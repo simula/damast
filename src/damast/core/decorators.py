@@ -216,11 +216,12 @@ def output(requirements: dict[str, Any], exclusive: bool = False):
                 )
 
             if not exclusive:
+                dropped = args[0].dropped_columns() if isinstance(args[0], PipelineElement) else []
                 for c in input_columns:
-                    if c not in adf.column_names:
+                    if c not in adf.column_names and c not in dropped:
                         raise RuntimeError(
                             f"output: column '{c}' was removed by decorated function."
-                            f" Only adding of columns is permitted."
+                            f" Only adding of columns is permitted, unless listed in dropped_columns()."
                         )
 
             # Ensure that name mapping are applied correctly

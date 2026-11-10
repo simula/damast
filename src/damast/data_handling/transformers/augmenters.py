@@ -19,6 +19,7 @@ from damast.core import AnnotatedDataFrame
 from damast.core.dataprocessing import PipelineElement
 from damast.core.types import DataFrame, XDataFrame
 from damast.utils import fromisoformat
+from damast.utils.time import Time
 
 __all__ = [
     "AddDeltaTime",
@@ -28,6 +29,7 @@ __all__ = [
     "BallTreeAugmenter",
     "JoinDataFrameByColumn",
     "MultiplyValue",
+    "ParseTimestamp",
     "SphericalKDTreeAugmenter"
 ]
 
@@ -356,6 +358,31 @@ class AddTimestamp(PipelineElement):
         df.lazyframe = df.lazyframe.with_columns(
                 (pl.col(from_mapped_name).str.to_datetime().dt.timestamp("ms")/1000.0).alias(to_mapped_name)
         )
+        return df
+
+
+class ParseTimestamp(PipelineElement):
+    """
+    Turn a column into a datetime: text is parsed, dates are taken at midnight, numbers as epoch
+    seconds - see `Time.parse_datetime`. A datetime column is left as it is.
+
+    Args:
+        format: strftime-like format of text timestamps, inferred if None - text without an offset is
+            then read as UTC
+    """
+
+    def __init__(self, format: str | None = None):
+        self.format = format
+
+    @damast.core.describe("Parse the timestamp into a datetime")
+    @damast.core.input({"timestamp": {}})
+    @damast.core.output({"timestamp": {}})
+    def transform(self, df: AnnotatedDataFrame) -> AnnotatedDataFrame:
+        column = self.get_name("timestamp")
+        dtype = df.lazyframe.collect_schema()[column]
+
+        df.lazyframe = df.lazyframe.with_columns(Time.parse_datetime(column, dtype, self.format))
+        df.metadata[column].representation_type = df.lazyframe.collect_schema()[column]
         return df
 
 
