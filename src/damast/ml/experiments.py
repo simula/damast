@@ -19,7 +19,12 @@ import yaml
 from damast.core.dataframe import AnnotatedDataFrame
 from damast.core.dataprocessing import DataProcessingPipeline
 from damast.core.types import DataFrame
-from damast.data_handling.accessors import GroupSequenceAccessor, GroupWindowAccessor, partition_sizes
+from damast.data_handling.accessors import (
+    GroupSequenceAccessor,
+    GroupWindowAccessor,
+    _parse_duration,
+    partition_sizes,
+)
 from damast.ml import keras
 from damast.ml.evaluation import classification_metrics, forecast_metrics
 from damast.ml.models.base import BaseModel, ModelInstanceDescription
@@ -873,7 +878,13 @@ class Experiment:
         if isinstance(self.learning_task, ClassificationTask):
             return classification_metrics(y_true.argmax(axis=1), y_pred.argmax(axis=1),
                                           classes=self.learning_task.classes)
-        return forecast_metrics(y_true, y_pred, targets=self.learning_task.targets)
+        step_duration = None
+        if isinstance(self.learning_task, TemporalForecastTask):
+            # in seconds for a duration string, otherwise in the unit of the timestamp column
+            horizon = self.learning_task.forecast_horizon
+            horizon = _parse_duration(horizon).total_seconds() if isinstance(horizon, str) else float(horizon)
+            step_duration = horizon / self.learning_task.forecast_length
+        return forecast_metrics(y_true, y_pred, targets=self.learning_task.targets, step_duration=step_duration)
 
     def _predictions_frame(self, windows: pl.DataFrame, y_true: np.ndarray, y_pred: np.ndarray,
                            last_inputs: np.ndarray) -> pl.DataFrame:

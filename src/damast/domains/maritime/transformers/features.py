@@ -6,14 +6,43 @@ import polars_h3
 import damast.core
 from damast.core import AnnotatedDataFrame
 from damast.core.dataprocessing import PipelineElement
+from damast.domains.maritime.math.spatial import EARTH_RADIUS_IN_KM
 
 __all__ = [
     "AngularVelocity",
     "DeltaDistance",
     "Heading",
+    "KinematicFeatures",
+    "MOTION_FEATURES",
+    "NAV_STATUS_FEATURES",
     "Speed",
+    "TrackCoordinates",
     "wrapped_angle",
 ]
+
+#: Speed over ground AIS reserves for 'not available', in knots
+SOG_NOT_AVAILABLE: float = 102.3
+
+#: Navigational status codes with a column of their own (0 under way using engine ... 8 under way
+#: sailing); 9-14 are reserved or for special craft, 15 is 'not defined'
+NAV_STATUS_CODES: tuple[int, ...] = tuple(range(9))
+
+#: The columns of the one-hot navigational status
+NAV_STATUS_FEATURES: list[str] = ([f"ml_nav_status_{code}" for code in NAV_STATUS_CODES]
+                                  + ["ml_nav_status_other", "ml_nav_status_undefined"])
+
+#: The movement inputs of `KinematicFeatures`, without the navigational status
+MOTION_FEATURES: list[str] = ["ml_speed", "ml_delta_time", "ml_delta_distance", "ml_delta_heading",
+                              "ml_angular_velocity", "ml_sog", "ml_cog_sin", "ml_cog_cos"]
+
+# Scales of KinematicFeatures: a typical upper value of each, so that the inputs are of order 1
+_SPEED_MAX_KMH = 100.0
+_SPEED_SCALE_KMH = 50.0
+_SOG_MAX_KN = 60.0
+#: Scale of the speed over ground: ml_sog is the speed in units of this many knots
+SOG_SCALE_KN: float = 30.0
+_DISTANCE_SCALE_KM = 5.0
+_TURN_RATE_MAX = 0.2  # rad/s, about 11 degrees per second
 
 
 def wrapped_angle(angle: pl.Expr) -> pl.Expr:
@@ -252,3 +281,136 @@ class AngularVelocity(PipelineElement):
 
         return df
 
+
+
+class KinematicFeatures(PipelineElement):
+    """
+    The movement of a vessel as model inputs without its position, ``ml_*`` columns of type Float64.
+
+    - ``ml_speed``, ``ml_sog``: the speed derived from the positions and the reported speed over ground,
+      clipped and scaled; a row without a reported speed (or with 102.3, 'not available') is dropped
+    - ``ml_cog_sin``, ``ml_cog_cos``: the reported course; 0 for both when it is not available (360) or missing
+    - ``ml_delta_time``, ``ml_delta_distance``: the gap to the previous row and the distance covered in it,
+      capped at ``max_gap_s`` - the distance in proportion, so that the speed stays - so that the first row
+      after a long gap does not stand out by orders of magnitude
+    - ``ml_delta_heading``, ``ml_angular_velocity``: the change of the bearing between positions and its rate,
+      the rate clipped at 0.2 rad/s
+    - ``ml_nav_status_0`` ... ``ml_nav_status_8``, ``ml_nav_status_other``, ``ml_nav_status_undefined``: the
+      reported navigational status, one-hot
+
+    The scales are fixed physical ones rather than statistics fitted to a dataset, so that every dataset is
+    transformed alike - a model trained on one source can be evaluated on another.
+
+    The bearing of :class:`Heading` points from a row to the next position. With ``causal`` (default), the
+    change of bearing and its rate are therefore taken one row later - so that an input never depends on a
+    position after it, which a forecast would otherwise see ahead of time.
+
+    Missing values become 0, as a model input cannot be missing.
+
+    :param max_gap_s: Longest gap between two rows that counts in full, in seconds
+    :param causal: Whether to shift the change of bearing so that it only depends on earlier positions
+    """
+
+    max_gap_s: float
+    causal: bool
+
+    def __init__(self, max_gap_s: float = 300.0, causal: bool = True):
+        self.max_gap_s = max_gap_s
+        self.causal = causal
+
+    @damast.core.describe("Movement inputs without position")
+    @damast.core.input({
+        "group": {"representation_type": int},
+        "sort": {},
+        "sog": {"representation_type": float},
+        "cog": {"representation_type": float},
+        "nav_status": {"representation_type": int},
+        "delta_time": {"representation_type": float},
+        "delta_distance": {"representation_type": float},
+        "speed": {"representation_type": float},
+        "delta_heading": {"representation_type": float},
+    })
+    @damast.core.output({name: {"representation_type": float} for name in MOTION_FEATURES + NAV_STATUS_FEATURES})
+    def transform(self, df: AnnotatedDataFrame) -> AnnotatedDataFrame:
+        group, sort = self.get_name("group"), self.get_name("sort")
+        sog, cog, nav_status = self.get_name("sog"), self.get_name("cog"), self.get_name("nav_status")
+        delta_time, delta_distance = self.get_name("delta_time"), self.get_name("delta_distance")
+        speed, delta_heading = self.get_name("speed"), self.get_name("delta_heading")
+
+        turn = wrapped_angle(pl.col(delta_heading))
+        if self.causal:
+            turn = turn.shift(1).over(group)
+        # within the gap that counts in full, the distance in proportion - so the speed is kept
+        counted = pl.min_horizontal(pl.col(delta_time), pl.lit(self.max_gap_s))
+        course = pl.col(cog).radians()
+        course_known = pl.col(cog).is_not_null() & (pl.col(cog) >= 0) & (pl.col(cog) < 360)
+
+        df.lazyframe = (
+            df.lazyframe
+            .filter(pl.col(sog).is_not_null() & (pl.col(sog) != SOG_NOT_AVAILABLE))
+            .sort(group, sort)
+            .with_columns(
+                (pl.col(speed).clip(0, _SPEED_MAX_KMH) / _SPEED_SCALE_KMH).alias("ml_speed"),
+                (pl.col(sog).clip(0, _SOG_MAX_KN) / SOG_SCALE_KN).alias("ml_sog"),
+                pl.when(course_known).then(course.sin()).otherwise(0.0).alias("ml_cog_sin"),
+                pl.when(course_known).then(course.cos()).otherwise(0.0).alias("ml_cog_cos"),
+                (counted / self.max_gap_s).alias("ml_delta_time"),
+                (pl.col(delta_distance) * counted / pl.col(delta_time) / _DISTANCE_SCALE_KM).alias("ml_delta_distance"),
+                (turn / math.pi).alias("ml_delta_heading"),
+                ((turn / pl.col(delta_time)).clip(-_TURN_RATE_MAX, _TURN_RATE_MAX) / _TURN_RATE_MAX)
+                .alias("ml_angular_velocity"),
+                *[(pl.col(nav_status) == code).fill_null(False).cast(pl.Float64).alias(f"ml_nav_status_{code}")
+                  for code in NAV_STATUS_CODES],
+                pl.col(nav_status).is_between(9, 14).fill_null(False).cast(pl.Float64).alias("ml_nav_status_other"),
+                (pl.col(nav_status).is_null() | ~pl.col(nav_status).is_between(0, 14))
+                .cast(pl.Float64).alias("ml_nav_status_undefined"),
+            )
+            # a missing input - e.g. the first row's gap - and a division by a gap of 0 become 0
+            .with_columns([pl.col(name).cast(pl.Float64).fill_nan(None).fill_null(0.0) for name in MOTION_FEATURES])
+        )
+        return df
+
+
+class TrackCoordinates(PipelineElement):
+    """
+    The track of each vessel in local km: ``track_east_km`` and ``track_north_km``, cumulated from the
+    steps between its positions.
+
+    A step is taken on a sphere locally flat around it - east scaled by the cosine of its mean latitude,
+    and across the antimeridian the short way round. The change of these coordinates over a horizon is the
+    displacement east and north, e.g. as forecast target with ``target_reference="last_input"`` of
+    :class:`damast.data_handling.accessors.GroupWindowAccessor`. They are continuous along a track, so a
+    linear interpolation of them is a linear interpolation between positions.
+
+    .. note::
+        Their value tells where a vessel is - as model input, it ties a model to the region it was
+        trained on.
+    """
+
+    @damast.core.describe("Track of each vessel in local east/north km")
+    @damast.core.input({
+        "group": {},
+        "sort": {},
+        "lat": {"unit": "deg"},
+        "lon": {"unit": "deg"},
+    })
+    @damast.core.output({"track_east_km": {"representation_type": float, "unit": "km"},
+                         "track_north_km": {"representation_type": float, "unit": "km"}})
+    def transform(self, df: AnnotatedDataFrame) -> AnnotatedDataFrame:
+        group, sort = self.get_name("group"), self.get_name("sort")
+        lat, lon = self.get_name("lat"), self.get_name("lon")
+
+        step_lon = (pl.col(lon).diff() + 180) % 360 - 180
+        mean_lat = (pl.col(lat) + pl.col(lat).shift(1)) / 2
+        km_per_degree = math.pi / 180 * EARTH_RADIUS_IN_KM
+        df.lazyframe = (
+            df.lazyframe
+            .sort(group, sort)
+            .with_columns(
+                (step_lon * km_per_degree * mean_lat.radians().cos()).fill_null(0.0).cum_sum().over(group)
+                .alias(self.get_name("track_east_km")),
+                (pl.col(lat).diff() * km_per_degree).fill_null(0.0).cum_sum().over(group)
+                .alias(self.get_name("track_north_km")),
+            )
+        )
+        return df

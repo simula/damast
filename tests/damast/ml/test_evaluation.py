@@ -55,3 +55,16 @@ def test_forecast_metrics_reject_mismatching_shapes():
 
 def test_forecast_metrics_of_no_window():
     assert forecast_metrics(np.zeros((0, 2, 2)), np.zeros((0, 2, 2)), ["a", "b"])["steps"] == []
+
+
+def test_forecast_metrics_average_and_final_displacement_error():
+    y_true = np.zeros((2, 2, 2))
+    y_pred = np.array([[[3.0, 4.0], [1.0, 0.0]],
+                       [[0.0, 0.0], [0.0, 1.0]]])
+
+    metrics = forecast_metrics(y_true, y_pred, targets=["east", "north"], step_duration=30.0)
+
+    assert metrics["ade"] == pytest.approx((5 + 1 + 0 + 1) / 4)
+    assert metrics["fde"] == pytest.approx(1.0)
+    assert [step["time"] for step in metrics["steps"]] == [30.0, 60.0]
+    assert "time" not in forecast_metrics(y_true, y_pred, targets=["east", "north"])["steps"][0]

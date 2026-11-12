@@ -1,5 +1,5 @@
 from .augmenters import AddMissingAISStatus, AddVesselType, ComputeClosestAnchorage
-from .features import AngularVelocity, DeltaDistance, Heading, Speed
+from .features import AngularVelocity, DeltaDistance, Heading, KinematicFeatures, Speed, TrackCoordinates
 from .mmsi_pattern_classifier import MMSIPatternClassifier
 
 __all__ = [
@@ -9,6 +9,8 @@ __all__ = [
     "ComputeClosestAnchorage",
     "DeltaDistance",
     "Heading",
+    "KinematicFeatures",
     "MMSIPatternClassifier",
-    "Speed"
+    "Speed",
+    "TrackCoordinates"
 ]

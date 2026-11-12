@@ -53,18 +53,23 @@ def classification_metrics(y_true: np.ndarray, y_pred: np.ndarray, classes: list
     }
 
 
-def forecast_metrics(y_true: np.ndarray, y_pred: np.ndarray, targets: list[str]) -> dict[str, Any]:
+def forecast_metrics(y_true: np.ndarray, y_pred: np.ndarray, targets: list[str],
+                     step_duration: float | None = None) -> dict[str, Any]:
     """
-    Metrics of a forecast, per forecast step.
+    Metrics of a forecast, overall and per forecast step.
 
     The Euclidean error combines all targets of a step into one distance - meaningful when the targets
-    are components of one vector in one unit, e.g. a displacement east and north in km.
+    are components of one vector in one unit, e.g. a displacement east and north in km. Its mean over
+    all steps is the average displacement error (``ade``), its mean at the last step the final
+    displacement error (``fde``).
 
     :param y_true: True values, of shape :code:`(windows, forecast_length, targets)`
     :param y_pred: Predicted values, of the same shape
     :param targets: Names of the targets
-    :return: Per step: ``mae`` and ``rmse`` per target, and the ``euclidean`` error's mean, median, p90
-        and max
+    :param step_duration: If given, the time between two forecast steps - each step then states its
+        ``time`` after the end of the input window, in this unit
+    :return: ``ade`` and ``fde``, and per step: ``mae`` and ``rmse`` per target, and the ``euclidean``
+        error's mean, median, p90 and max
     """
     y_true = np.asarray(y_true, dtype=float)
     y_pred = np.asarray(y_pred, dtype=float)
@@ -73,7 +78,7 @@ def forecast_metrics(y_true: np.ndarray, y_pred: np.ndarray, targets: list[str])
                          f" got {y_true.shape} and {y_pred.shape}")
 
     if y_true.shape[0] == 0:
-        return {"windows": 0, "targets": list(targets), "steps": []}
+        return {"windows": 0, "targets": list(targets), "ade": None, "fde": None, "steps": []}
 
     error = y_pred - y_true
     euclidean = np.sqrt((error ** 2).sum(axis=2))
@@ -81,9 +86,11 @@ def forecast_metrics(y_true: np.ndarray, y_pred: np.ndarray, targets: list[str])
     for k in range(y_true.shape[1]):
         steps.append({
             "step": k + 1,
+            **({} if step_duration is None else {"time": float(step_duration * (k + 1))}),
             "mae": {t: float(np.abs(error[:, k, j]).mean()) for j, t in enumerate(targets)},
             "rmse": {t: float(np.sqrt((error[:, k, j] ** 2).mean())) for j, t in enumerate(targets)},
             "euclidean": {"mean": float(euclidean[:, k].mean()), "median": float(np.median(euclidean[:, k])),
                           "p90": float(np.quantile(euclidean[:, k], 0.9)), "max": float(euclidean[:, k].max())},
         })
-    return {"windows": int(y_true.shape[0]), "targets": list(targets), "steps": steps}
+    return {"windows": int(y_true.shape[0]), "targets": list(targets),
+            "ade": float(euclidean.mean()), "fde": float(euclidean[:, -1].mean()), "steps": steps}

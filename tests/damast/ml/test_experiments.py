@@ -673,3 +673,37 @@ def test_evaluation_csv_collects_every_evaluation(tmp_path):
 
     evaluations = model.get_evaluations()
     assert len(evaluations) == 2 and list(evaluations["dataset"]) == [model.name, "again"]
+
+
+# --- reference forecasts on track coordinates
+
+def test_baselines_forecast_track_coordinates(tmp_path):
+    from damast.domains.maritime.transformers import TrackCoordinates
+    from damast.ml.models.baselines import ConstantPosition, ConstantVelocity
+
+    dataset = _temporal_dataset(tmp_path / "test.parquet")
+    pipeline = DataProcessingPipeline(name="tracks", base_dir=tmp_path) \
+        .add("track", TrackCoordinates(), name_mappings={"group": "mmsi", "sort": "date_time_utc"})
+    targets = ["track_east_km", "track_north_km"]
+    window, horizon, forecast_length = "10m", "4m", 2
+    task = TemporalForecastTask(
+        label="reference", pipeline=pipeline, features=targets, targets=targets,
+        models=[ModelInstanceDescription(ConstantPosition, {"forecast_length": forecast_length}),
+                ModelInstanceDescription(ConstantVelocity, {
+                    "position_features": targets, "window": window, "forecast_horizon": horizon,
+                    "forecast_length": forecast_length})],
+        group_column="mmsi", timestamp_column="date_time_utc",
+        window=window, sequence_length=5, forecast_horizon=horizon, forecast_length=forecast_length,
+        max_gap="5m", target_reference="last_input",
+        training_parameters=TrainingParameters(epochs=1, steps_per_epoch=1, validation_steps=1))
+    assert LearningTask.from_dict(data=dict(task)) == task
+
+    experiment = Experiment(learning_task=task, input_data=dataset, output_directory=tmp_path,
+                            batch_size=16, evaluation_steps=None, seed=7, max_evaluation_windows=100)
+    experiment.run()
+
+    for model in ["ConstantPosition-reference", "ConstantVelocity-reference"]:
+        metrics = experiment._evaluation_report[model]["metrics"]
+        assert metrics["windows"] > 0
+        assert metrics["fde"] >= 0 and metrics["ade"] >= 0
+        assert [step["time"] for step in metrics["steps"]] == [120.0, 240.0]

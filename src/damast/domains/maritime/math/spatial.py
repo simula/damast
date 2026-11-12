@@ -18,6 +18,7 @@ __all__ = [
     "dms2decdeg",
     "great_circle_distance",
     "haversine_distance",
+    "offset_position",
     "reverse_bearing",
 ]
 
@@ -169,6 +170,31 @@ def great_circle_distance(lat_1: npt.NDArray[np.float64],
 
 # Alias under the formula's common name - identical to great_circle_distance.
 haversine_distance = great_circle_distance
+
+
+def offset_position(lat: npt.NDArray[np.float64],
+                    lon: npt.NDArray[np.float64],
+                    east_km: npt.NDArray[np.float64],
+                    north_km: npt.NDArray[np.float64],
+                    earth_radius_in_km: float = EARTH_RADIUS_IN_KM) -> tuple[npt.NDArray[np.float64],
+                                                                              npt.NDArray[np.float64]]:
+    """
+    The position a displacement east and north away, on a sphere locally flat around the step.
+
+    The inverse of :class:`damast.domains.maritime.transformers.TrackCoordinates`: east is scaled by the
+    cosine of the mean latitude, and the longitude wraps around at the antimeridian.
+
+    :param lat: Latitudes, in degrees
+    :param lon: Longitudes, in degrees
+    :param east_km: Displacement east
+    :param north_km: Displacement north
+    :param earth_radius_in_km: The radius of the earth
+    :return: Latitudes and longitudes of the displaced positions, in degrees
+    """
+    km_per_degree = np.pi / 180 * earth_radius_in_km
+    new_lat = lat + north_km / km_per_degree
+    new_lon = lon + east_km / (km_per_degree * np.cos(np.radians((lat + new_lat) / 2)))
+    return new_lat, (new_lon + 180) % 360 - 180
 
 
 def chord_distance(d: npt.NDArray[np.float64], earth_radius_in_km: float = EARTH_RADIUS_IN_KM) -> npt.NDArray[np.float64]:

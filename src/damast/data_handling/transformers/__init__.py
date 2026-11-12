@@ -11,6 +11,7 @@ from .augmenters import (
     MultiplyValue,
 )
 from .filters import DropMissingOrNan, Filter, FilterWithin, RemoveValueRows
+from .healpix_binning import Healpix, healpix_ids
 from .normalizers import normalize
 
 __all__ = [
@@ -22,8 +23,10 @@ __all__ = [
     "DropMissingOrNan",
     "Filter",
     "FilterWithin",
+    "Healpix",
     "JoinDataFrameByColumn",
     "MultiplyValue",
     "RemoveValueRows",
+    "healpix_ids",
     "normalize"
 ]
