@@ -1,7 +1,14 @@
 import numpy as np
+import polars as pl
 import pytest
 
-from damast.ml.evaluation import classification_metrics, forecast_metrics
+from damast.ml.evaluation import (
+    classification_metrics,
+    forecast_metrics,
+    gaussian_metrics,
+    grouped_forecast_metrics,
+    skill_scores,
+)
 
 
 def test_classification_metrics_from_a_hand_counted_confusion_matrix():
@@ -68,3 +75,73 @@ def test_forecast_metrics_average_and_final_displacement_error():
     assert metrics["fde"] == pytest.approx(1.0)
     assert [step["time"] for step in metrics["steps"]] == [30.0, 60.0]
     assert "time" not in forecast_metrics(y_true, y_pred, targets=["east", "north"])["steps"][0]
+
+
+def _results(*ades_and_steps):
+    """Results of models with an ade, fde and a mean error per step."""
+    return {name: {"metrics": {"ade": ade, "fde": fde, "steps": [{"euclidean": {"mean": m}} for m in steps]}}
+            for name, ade, fde, steps in ades_and_steps}
+
+
+def test_skill_is_relative_to_the_reference():
+    results = _results(("reference", 2.0, 4.0, [1.0, 4.0]), ("model", 1.0, 5.0, [1.0, 2.0]),
+                       ("perfect", 0.0, 0.0, [0.0, 0.0]))
+
+    skill = skill_scores(results, reference="reference")
+
+    assert skill["model"] == {"ade": 0.5, "fde": -0.25, "steps": [0.0, 0.5]}
+    assert skill["perfect"] == {"ade": 1.0, "fde": 1.0, "steps": [1.0, 1.0]}
+    assert skill["reference"]["ade"] == 0.0
+
+
+def test_skill_without_a_reference_error_is_undefined():
+    skill = skill_scores(_results(("reference", 0.0, 0.0, [0.0]), ("model", 1.0, 1.0, [1.0])), "reference")
+
+    assert skill["model"] == {"ade": None, "fde": None, "steps": [None]}
+    with pytest.raises(KeyError, match="no reference model 'other'"):
+        skill_scores(_results(("model", 1.0, 1.0, [1.0])), "other")
+
+
+def test_forecast_metrics_per_group_of_windows():
+    # two steps of (east, north); slow windows are forecast exactly, fast ones 1 km off at each step
+    predictions = pl.DataFrame({
+        "last_speed": [1.0, 2.0, 20.0, None],
+        **{f"true_{t}_{k}": [0.0] * 4 for t in ("east", "north") for k in (1, 2)},
+        **{f"predicted_{t}_{k}": [0.0, 0.0, 1.0 if t == "east" else 0.0, 5.0]
+           for t in ("east", "north") for k in (1, 2)},
+    })
+
+    metrics = grouped_forecast_metrics(predictions, ["east", "north"],
+                                       by=pl.when(pl.col("last_speed") < 10).then(pl.lit("slow"))
+                                       .when(pl.col("last_speed") >= 10).then(pl.lit("fast")),
+                                       step_duration=60.0)
+
+    assert list(metrics) == ["fast", "slow"]
+    assert (metrics["slow"]["windows"], metrics["slow"]["ade"]) == (2, 0.0)
+    assert (metrics["fast"]["windows"], metrics["fast"]["fde"]) == (1, 1.0)
+    assert metrics["fast"]["steps"][1]["time"] == 120.0
+
+
+def test_gaussian_metrics_of_an_exact_forecast():
+    y = np.zeros((2, 1, 1))
+
+    metrics = gaussian_metrics(y, y, np.zeros_like(y), targets=["x"])
+
+    assert metrics["nll"]["x"] == pytest.approx(0.5 * np.log(2 * np.pi))
+    assert metrics["coverage_50"]["x"] == metrics["coverage_90"]["x"] == 1.0
+    assert metrics["crps"]["x"] == pytest.approx((np.sqrt(2) - 1) / np.sqrt(np.pi))
+    assert metrics["std"]["x"] == 1.0
+
+
+def test_gaussian_metrics_of_a_calibrated_forecast():
+    rng = np.random.default_rng(0)
+    std = 2.0
+    mean = rng.normal(size=(20_000, 1, 2))
+    y_true = mean + rng.normal(scale=std, size=mean.shape)
+
+    metrics = gaussian_metrics(y_true, mean, np.full(mean.shape, np.log(std ** 2)), targets=["a", "b"])
+
+    assert metrics["coverage_50"]["a"] == pytest.approx(0.5, abs=0.02)
+    assert metrics["coverage_90"]["b"] == pytest.approx(0.9, abs=0.02)
+    # the CRPS of a calibrated normal forecast is std / sqrt(pi)
+    assert metrics["crps"]["a"] == pytest.approx(std / np.sqrt(np.pi), rel=0.03)

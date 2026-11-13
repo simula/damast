@@ -26,7 +26,8 @@ from damast.data_handling.accessors import (
     partition_sizes,
 )
 from damast.ml import keras
-from damast.ml.evaluation import classification_metrics, forecast_metrics
+from damast.ml import losses  # registers damast's losses, so that a training can name them
+from damast.ml.evaluation import classification_metrics, forecast_metrics, gaussian_metrics, skill_scores
 from damast.ml.models.base import BaseModel, ModelInstanceDescription
 from damast.utils import set_random_seed
 
@@ -417,6 +418,7 @@ class Experiment:
                  evaluation={},
                  seed: int | None = None,
                  max_evaluation_windows: int | None = None,
+                 reference_model: str | None = None,
                  ):
         """
         :param learning_task:  A description of the machine-learning model setup
@@ -435,6 +437,9 @@ class Experiment:
             the initial weights - see :func:`damast.utils.set_random_seed`
         :param max_evaluation_windows: If given, the evaluation on fixed windows uses at most this many,
             drawn at random
+        :param reference_model: Class name of one of the task's models, e.g. ``"ConstantVelocity"`` - the
+            evaluation on fixed windows of a forecast then gives each model's skill relative to it, see
+            :func:`damast.ml.evaluation.skill_scores`
         """
         if isinstance(learning_task, LearningTask):
             self.learning_task = learning_task
@@ -464,6 +469,12 @@ class Experiment:
         self._trained_models = []
         self.seed = seed
         self.max_evaluation_windows = max_evaluation_windows
+
+        model_classes = [m.model.__name__ for m in self.learning_task.models]
+        if reference_model is not None and reference_model not in model_classes:
+            raise ValueError(f"{self.__class__.__name__}.__init__: reference_model '{reference_model}' is not"
+                             f" one of the task's models {model_classes}")
+        self.reference_model = reference_model
 
     @classmethod
     def from_file(cls,
@@ -782,15 +793,25 @@ class Experiment:
         :param learning_rate: The learning rate of the optimizer
         :param loss_function: The loss function, None for the learning task's default
         :param optimizer: Name of a keras optimizer
-        :param metrics: Names of keras metrics, None for the learning task's default
+        :param metrics: Names of keras metrics, None for the learning task's default - none with a
+            :class:`damast.ml.losses.GaussianNLL` loss, whose outputs point metrics cannot compare
 
         :return: model instance
         """
         # NOTE: This should probably be an individual step, as we could re-use an existing model to continue training
         model = self.instantiate_model(model_instance_description, output_dir=output_dir, suffix=suffix)
 
-        model.build(loss_function=loss_function or self.learning_task.default_loss,
-                    metrics=metrics or self.learning_task.default_metrics,
+        loss_function = loss_function or self.learning_task.default_loss
+        # a loss registered with keras, e.g. "damast>GaussianNLL", is not found by its name otherwise
+        registered_loss = keras.saving.get_registered_object(loss_function)
+        if registered_loss is not None:
+            loss_function = registered_loss()
+        if metrics is None:
+            # a forecast of a distribution has more outputs than targets, which point metrics cannot compare -
+            # its evaluation on fixed windows gives the metrics of the distribution
+            metrics = [] if isinstance(loss_function, losses.GaussianNLL) else self.learning_task.default_metrics
+        model.build(loss_function=loss_function,
+                    metrics=metrics,
                     optimizer=keras.optimizers.get({"class_name": optimizer,
                                                     "config": {"learning_rate": learning_rate}}))
 
@@ -857,20 +878,42 @@ class Experiment:
         :param windows: The windows, see :func:`evaluation_windows`
         :param output_dir: Directory of the predictions
         :param dataset_label: Name of the evaluated data, e.g. ``"test"``
+        A forecast model whose output has twice the targets per step forecasts a normal distribution (see
+        :class:`damast.ml.losses.GaussianNLL`): its metrics are those of the means, plus
+        ``metrics["probabilistic"]`` (:func:`damast.ml.evaluation.gaussian_metrics`), and its predictions
+        have the standard deviations as ``predicted_std_<target>_<step>``. With a :attr:`reference_model`
+        each forecast model also gets its ``skill`` relative to it.
+
         :return: Per model the number of windows and the metrics, see :mod:`damast.ml.evaluation`
         """
         group_ids = windows[group].unique().to_list()
+        is_forecast = not isinstance(self.learning_task, ClassificationTask)
         results = {}
         for model in models:
             batches = self.create_generator(adf, group=group, group_ids=group_ids, infinite=False, windows=windows)
             y_true, y_pred, last_inputs = model.predict_batches(batches)
-            y_pred = y_pred.reshape(y_true.shape)
+            log_variance = None
+            if is_forecast and y_pred.size == 2 * y_true.size:
+                y_pred = y_pred.reshape(*y_true.shape[:2], 2 * y_true.shape[2])
+                y_pred, log_variance = y_pred[..., :y_true.shape[2]], y_pred[..., y_true.shape[2]:]
+            else:
+                y_pred = y_pred.reshape(y_true.shape)
 
             directory = Path(output_dir) / model.name
             directory.mkdir(parents=True, exist_ok=True)
-            self._predictions_frame(windows, y_true, y_pred, last_inputs).write_parquet(
+            std = None if log_variance is None else np.exp(log_variance / 2)
+            self._predictions_frame(windows, y_true, y_pred, last_inputs, std).write_parquet(
                 directory / f"predictions-{dataset_label}.parquet")
-            results[model.name] = {"windows": windows.height, "metrics": self._metrics(y_true, y_pred)}
+            metrics = self._metrics(y_true, y_pred)
+            if log_variance is not None:
+                metrics["probabilistic"] = gaussian_metrics(y_true, y_pred, log_variance,
+                                                            targets=self.learning_task.targets)
+            results[model.name] = {"windows": windows.height, "metrics": metrics}
+
+        if self.reference_model is not None and is_forecast:
+            reference = f"{self.reference_model}-{self.learning_task.label}"
+            for name, skill in skill_scores(results, reference=reference).items():
+                results[name]["skill"] = skill
         return results
 
     def _metrics(self, y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, Any]:
@@ -887,8 +930,9 @@ class Experiment:
         return forecast_metrics(y_true, y_pred, targets=self.learning_task.targets, step_duration=step_duration)
 
     def _predictions_frame(self, windows: pl.DataFrame, y_true: np.ndarray, y_pred: np.ndarray,
-                           last_inputs: np.ndarray) -> pl.DataFrame:
-        """The windows with their true and predicted values, and their last input step."""
+                           last_inputs: np.ndarray, std: np.ndarray | None = None) -> pl.DataFrame:
+        """The windows with their true and predicted values (and standard deviations), and their last input
+        step."""
         task = self.learning_task
         if isinstance(task, ClassificationTask):
             values = [pl.Series("true_class", [task.classes[i] for i in y_true.argmax(axis=1)]),
@@ -898,6 +942,9 @@ class Experiment:
             values = [pl.Series(f"{kind}_{t}_{k + 1}", array[:, k, j])
                       for k in range(y_true.shape[1]) for j, t in enumerate(task.targets)
                       for kind, array in (("true", y_true), ("predicted", y_pred))]
+            if std is not None:
+                values += [pl.Series(f"predicted_std_{t}_{k + 1}", std[:, k, j])
+                           for k in range(std.shape[1]) for j, t in enumerate(task.targets)]
         last = [pl.Series(f"last_{f}", last_inputs[:, j]) for j, f in enumerate(task.features)]
         return windows.with_columns(values + last)
 
@@ -1107,3 +1154,4 @@ class Experiment:
         yield "evaluation", self._evaluation_report
         yield "seed", self.seed
         yield "max_evaluation_windows", self.max_evaluation_windows
+        yield "reference_model", self.reference_model

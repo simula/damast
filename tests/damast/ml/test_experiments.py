@@ -699,11 +699,63 @@ def test_baselines_forecast_track_coordinates(tmp_path):
     assert LearningTask.from_dict(data=dict(task)) == task
 
     experiment = Experiment(learning_task=task, input_data=dataset, output_directory=tmp_path,
-                            batch_size=16, evaluation_steps=None, seed=7, max_evaluation_windows=100)
-    experiment.run()
+                            batch_size=16, evaluation_steps=None, seed=7, max_evaluation_windows=100,
+                            reference_model="ConstantPosition")
+    report = experiment.run()
+    assert Experiment.from_file(report).reference_model == "ConstantPosition"
 
     for model in ["ConstantPosition-reference", "ConstantVelocity-reference"]:
-        metrics = experiment._evaluation_report[model]["metrics"]
+        result = experiment._evaluation_report[model]
+        metrics = result["metrics"]
         assert metrics["windows"] > 0
         assert metrics["fde"] >= 0 and metrics["ade"] >= 0
         assert [step["time"] for step in metrics["steps"]] == [120.0, 240.0]
+        assert set(result["skill"]) == {"ade", "fde", "steps"}
+    assert experiment._evaluation_report["ConstantPosition-reference"]["skill"]["ade"] == 0.0
+
+    with pytest.raises(ValueError, match="reference_model 'Unknown' is not one of the task's models"):
+        Experiment(learning_task=task, input_data=dataset, reference_model="Unknown")
+
+
+class GaussianStepBaseline(Baseline):
+    """A forecast of a mean and log-variance for each of ``forecast_length`` steps of all targets."""
+
+    def __init__(self, forecast_length: int, **kwargs):
+        self.forecast_length = forecast_length
+        super().__init__(**kwargs)
+
+    def _init_model(self):
+        self.model = keras.models.Sequential([
+            keras.layers.Flatten(input_shape=[self.timeline_length, len(self.features)]),
+            keras.layers.Dense(self.forecast_length * 2 * len(self.targets)),
+            keras.layers.Reshape((self.forecast_length, 2 * len(self.targets)))
+        ])
+
+
+def test_a_forecast_of_a_normal_distribution_is_evaluated_with_its_uncertainty(tmp_path):
+    from damast.domains.maritime.transformers import TrackCoordinates
+
+    dataset = _temporal_dataset(tmp_path / "test.parquet")
+    pipeline = DataProcessingPipeline(name="tracks", base_dir=tmp_path) \
+        .add("track", TrackCoordinates(), name_mappings={"group": "mmsi", "sort": "date_time_utc"})
+    targets = ["track_east_km", "track_north_km"]
+    task = TemporalForecastTask(
+        label="gaussian", pipeline=pipeline, features=targets, targets=targets,
+        models=[ModelInstanceDescription(GaussianStepBaseline, {"forecast_length": 2})],
+        group_column="mmsi", timestamp_column="date_time_utc",
+        window="10m", sequence_length=5, forecast_horizon="4m", forecast_length=2,
+        max_gap="5m", target_reference="last_input",
+        training_parameters=TrainingParameters(epochs=1, steps_per_epoch=2, validation_steps=1, optimizer="adam",
+                                               learning_rate=0.01, loss_function="damast>GaussianNLL"))
+
+    experiment = Experiment(learning_task=task, input_data=dataset, output_directory=tmp_path,
+                            batch_size=16, evaluation_steps=None, seed=7, max_evaluation_windows=50)
+    run_dir = Path(experiment.run()).parent
+
+    metrics = experiment._evaluation_report["GaussianStepBaseline-gaussian"]["metrics"]
+    assert metrics["windows"] > 0 and len(metrics["steps"]) == 2
+    assert set(metrics["probabilistic"]) == {"nll", "coverage_50", "coverage_90", "crps", "std"}
+    assert set(metrics["probabilistic"]["crps"]) == set(targets)
+    predictions = pl.read_parquet(run_dir / "GaussianStepBaseline-gaussian" / "predictions-test.parquet")
+    assert {"predicted_track_east_km_1", "predicted_std_track_north_km_2"} <= set(predictions.columns)
+    assert (predictions["predicted_std_track_east_km_1"] > 0).all()

@@ -10,8 +10,14 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
+import polars as pl
+from scipy.special import ndtr
 
-__all__ = ["classification_metrics", "forecast_metrics"]
+__all__ = ["classification_metrics", "forecast_metrics", "gaussian_metrics", "grouped_forecast_metrics",
+           "skill_scores"]
+
+#: Standard normal quantiles of the central 50 % and 90 % intervals
+_Z_50, _Z_90 = 0.6744897501960817, 1.6448536269514722
 
 
 def classification_metrics(y_true: np.ndarray, y_pred: np.ndarray, classes: list[Any]) -> dict[str, Any]:
@@ -94,3 +100,89 @@ def forecast_metrics(y_true: np.ndarray, y_pred: np.ndarray, targets: list[str],
         })
     return {"windows": int(y_true.shape[0]), "targets": list(targets),
             "ade": float(euclidean.mean()), "fde": float(euclidean[:, -1].mean()), "steps": steps}
+
+
+def skill_scores(results: dict[str, dict[str, Any]], reference: str) -> dict[str, dict[str, Any]]:
+    """
+    The skill of each model's forecast relative to a reference, e.g. a constant velocity: ``1 - error / reference
+    error`` - 1 for a perfect forecast, 0 for one as good as the reference, negative for a worse one.
+
+    :param results: Per model ``{"metrics": forecast_metrics(...)}``, as
+        :func:`damast.ml.experiments.Experiment.evaluate_on_windows` returns them
+    :param reference: Name of the reference model among ``results``
+    :return: Per model the skill of ``ade``, of ``fde`` and of the mean Euclidean error per step - None where the
+        reference has no error
+    """
+    if reference not in results:
+        raise KeyError(f"skill_scores: no reference model '{reference}' among {sorted(results)}")
+
+    def skill(error: float | None, reference_error: float | None) -> float | None:
+        if error is None or not reference_error:
+            return None
+        return float(1 - error / reference_error)
+
+    ref = results[reference]["metrics"]
+    return {name: {"ade": skill(result["metrics"]["ade"], ref["ade"]),
+                   "fde": skill(result["metrics"]["fde"], ref["fde"]),
+                   "steps": [skill(step["euclidean"]["mean"], ref_step["euclidean"]["mean"])
+                             for step, ref_step in zip(result["metrics"]["steps"], ref["steps"])]}
+            for name, result in results.items()}
+
+
+def grouped_forecast_metrics(predictions: pl.DataFrame, targets: list[str], by: str | pl.Expr,
+                             step_duration: float | None = None) -> dict[str, dict[str, Any]]:
+    """
+    The metrics of a forecast per group of windows, e.g. per speed or vessel type - to see where a model
+    is good or bad.
+
+    :param predictions: The predictions of an evaluation, with the columns ``true_<target>_<step>`` and
+        ``predicted_<target>_<step>`` - see :func:`damast.ml.experiments.Experiment.evaluate_on_windows`.
+        Its ``last_<feature>`` columns tell the windows apart, other columns can be joined to it.
+    :param targets: Names of the targets
+    :param by: Column or expression that gives the group of a window, e.g.
+        ``pl.col("last_speed").cut([5, 15])`` - windows without a group (null) are left out
+    :param step_duration: If given, the time between two forecast steps, see :func:`forecast_metrics`
+    :return: Per group, as text, the metrics of :func:`forecast_metrics`
+    """
+    forecast_length = sum(1 for c in predictions.columns if c.startswith(f"true_{targets[0]}_"))
+    group = by if isinstance(by, pl.Expr) else pl.col(by)
+    frame = predictions.with_columns(group.cast(pl.String).alias("__group")).filter(pl.col("__group").is_not_null())
+
+    def values(part: pl.DataFrame, kind: str) -> np.ndarray:
+        return np.stack([part.select([f"{kind}_{t}_{k}" for t in targets]).to_numpy()
+                         for k in range(1, forecast_length + 1)], axis=1)
+
+    return {part["__group"][0]: forecast_metrics(values(part, "true"), values(part, "predicted"), targets,
+                                                 step_duration=step_duration)
+            for part in frame.sort("__group").partition_by("__group", maintain_order=True)}
+
+
+def gaussian_metrics(y_true: np.ndarray, mean: np.ndarray, log_variance: np.ndarray,
+                     targets: list[str]) -> dict[str, Any]:
+    """
+    Metrics of a forecast of a normal distribution per target - see :class:`damast.ml.losses.GaussianNLL`.
+
+    :param y_true: True values, of shape :code:`(windows, forecast_length, targets)`
+    :param mean: Forecast means, of the same shape
+    :param log_variance: Forecast logarithms of the variances, of the same shape
+    :param targets: Names of the targets
+    :return: Per target: the mean negative log-likelihood (``nll``), the fraction of true values inside the
+        central 50 % and 90 % intervals (``coverage_50``, ``coverage_90`` - as close to 0.5 and 0.9 as
+        possible for a calibrated forecast), the continuous ranked probability score (``crps``, in the unit
+        of the target - lower is better) and the mean standard deviation (``std``)
+    """
+    y_true, mean, log_variance = (np.asarray(a, dtype=float) for a in (y_true, mean, log_variance))
+    std = np.exp(log_variance / 2)
+    z = (y_true - mean) / std
+    nll = 0.5 * (np.log(2 * np.pi) + log_variance + z ** 2)
+    pdf = np.exp(-z ** 2 / 2) / np.sqrt(2 * np.pi)
+    crps = std * (z * (2 * ndtr(z) - 1) + 2 * pdf - 1 / np.sqrt(np.pi))
+
+    def per_target(values: np.ndarray) -> dict[str, float]:
+        return {t: float(values[..., j].mean()) for j, t in enumerate(targets)}
+
+    return {"nll": per_target(nll),
+            "coverage_50": per_target(np.abs(z) <= _Z_50),
+            "coverage_90": per_target(np.abs(z) <= _Z_90),
+            "crps": per_target(crps),
+            "std": per_target(std)}
