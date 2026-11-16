@@ -791,7 +791,8 @@ class Experiment:
         :param steps_per_epoch: Steps per epoch
         :param validation_steps: Number of validation steps
         :param learning_rate: The learning rate of the optimizer
-        :param loss_function: The loss function, None for the learning task's default
+        :param loss_function: The loss function, None for the learning task's default - the model's own
+            :attr:`damast.ml.models.base.BaseModel.loss_function` takes precedence
         :param optimizer: Name of a keras optimizer
         :param metrics: Names of keras metrics, None for the learning task's default - none with a
             :class:`damast.ml.losses.GaussianNLL` loss, whose outputs point metrics cannot compare
@@ -801,11 +802,7 @@ class Experiment:
         # NOTE: This should probably be an individual step, as we could re-use an existing model to continue training
         model = self.instantiate_model(model_instance_description, output_dir=output_dir, suffix=suffix)
 
-        loss_function = loss_function or self.learning_task.default_loss
-        # a loss registered with keras, e.g. "damast>GaussianNLL", is not found by its name otherwise
-        registered_loss = keras.saving.get_registered_object(loss_function)
-        if registered_loss is not None:
-            loss_function = registered_loss()
+        loss_function = self._loss(model, loss_function)
         if metrics is None:
             # a forecast of a distribution has more outputs than targets, which point metrics cannot compare -
             # its evaluation on fixed windows gives the metrics of the distribution
@@ -878,8 +875,8 @@ class Experiment:
         :param windows: The windows, see :func:`evaluation_windows`
         :param output_dir: Directory of the predictions
         :param dataset_label: Name of the evaluated data, e.g. ``"test"``
-        A forecast model whose output has twice the targets per step forecasts a normal distribution (see
-        :class:`damast.ml.losses.GaussianNLL`): its metrics are those of the means, plus
+        A forecast model trained with :class:`damast.ml.losses.GaussianNLL` - its own loss or the
+        experiment's - forecasts a normal distribution: its metrics are those of the means, plus
         ``metrics["probabilistic"]`` (:func:`damast.ml.evaluation.gaussian_metrics`), and its predictions
         have the standard deviations as ``predicted_std_<target>_<step>``. With a :attr:`reference_model`
         each forecast model also gets its ``skill`` relative to it.
@@ -893,9 +890,12 @@ class Experiment:
             batches = self.create_generator(adf, group=group, group_ids=group_ids, infinite=False, windows=windows)
             y_true, y_pred, last_inputs = model.predict_batches(batches)
             log_variance = None
-            if is_forecast and y_pred.size == 2 * y_true.size:
+            loss = self._loss(model, self.learning_task.training_parameters.loss_function)
+            if is_forecast and isinstance(loss, losses.GaussianNLL):
                 y_pred = y_pred.reshape(*y_true.shape[:2], 2 * y_true.shape[2])
                 y_pred, log_variance = y_pred[..., :y_true.shape[2]], y_pred[..., y_true.shape[2]:]
+                # the distribution the model was trained for, as its loss bounds it
+                log_variance = np.clip(log_variance, loss.min_log_variance, loss.max_log_variance)
             else:
                 y_pred = y_pred.reshape(y_true.shape)
 
@@ -915,6 +915,19 @@ class Experiment:
             for name, skill in skill_scores(results, reference=reference).items():
                 results[name]["skill"] = skill
         return results
+
+    def _loss(self, model: BaseModel, loss_function: str | None = None) -> str | keras.losses.Loss:
+        """
+        The loss a model trains with: its own, else the given one, else the learning task's default.
+
+        :param model: The model
+        :param loss_function: Name of the experiment's loss, None for the learning task's default
+        :return: The name of a keras loss, or an instance of a loss registered with keras (e.g.
+            ``"damast>GaussianNLL"``), which keras does not find by its name otherwise
+        """
+        loss_function = model.loss_function or loss_function or self.learning_task.default_loss
+        registered_loss = keras.saving.get_registered_object(loss_function)
+        return registered_loss() if registered_loss is not None else loss_function
 
     def _metrics(self, y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, Any]:
         """The metrics of the learning task, see :mod:`damast.ml.evaluation`."""

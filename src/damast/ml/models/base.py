@@ -87,6 +87,10 @@ class BaseModel(ABC):
     #: Underlying keras model
     model: keras.Model
 
+    #: Name of the loss this model trains with, e.g. ``"damast>GaussianNLL"`` for a forecast of a normal
+    #: distribution - None for the experiment's loss. A subclass or an instance may set it.
+    loss_function: str | None = None
+
     # Computation
     distribution_strategy: object | None
 
