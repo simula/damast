@@ -1,15 +1,27 @@
 import math
+from pathlib import Path
 
 import polars as pl
 import polars_h3
 
 import damast.core
 from damast.core import AnnotatedDataFrame
-from damast.core.dataprocessing import PipelineElement
+from damast.core.dataprocessing import DataProcessingPipeline, PipelineElement
+from damast.data_handling.transformers.augmenters import (
+    AddDeltaTime,
+    AddUndefinedValue,
+    AngleComponents,
+    Lag,
+    OneHot,
+    Ratio,
+    Rescale,
+)
+from damast.data_handling.transformers.filters import Filter
 from damast.domains.maritime.math.spatial import EARTH_RADIUS_IN_KM
 
 __all__ = [
     "AngularVelocity",
+    "CappedGap",
     "DeltaDistance",
     "Heading",
     "KinematicFeatures",
@@ -17,6 +29,8 @@ __all__ = [
     "NAV_STATUS_FEATURES",
     "Speed",
     "TrackCoordinates",
+    "kinematic_features_pipeline",
+    "kinematics_pipeline",
     "wrapped_angle",
 ]
 
@@ -307,6 +321,10 @@ class KinematicFeatures(PipelineElement):
 
     Missing values become 0, as a model input cannot be missing.
 
+    .. deprecated::
+        Superseded by :func:`kinematic_features_pipeline`, which composes the same inputs of generic
+        steps. Kept so that pipelines saved with this step keep loading.
+
     :param max_gap_s: Longest gap between two rows that counts in full, in seconds
     :param causal: Whether to shift the change of bearing so that it only depends on earlier positions
     """
@@ -414,3 +432,126 @@ class TrackCoordinates(PipelineElement):
             )
         )
         return df
+
+
+class CappedGap(PipelineElement):
+    """
+    The gap between two rows capped at ``max_gap_s``, and the distance covered in it in proportion -
+    so that the speed stays: ``capped_delta_time = min(delta_time, max_gap_s)`` and
+    ``capped_delta_distance = delta_distance * capped_delta_time / delta_time``.
+
+    The first row after a long gap - e.g. a vessel out of reach of a receiver - then does not stand out
+    by orders of magnitude.
+
+    :param max_gap_s: Longest gap that counts in full, in seconds
+    """
+    max_gap_s: float
+
+    def __init__(self, max_gap_s: float = 300.0):
+        self.max_gap_s = max_gap_s
+
+    @damast.core.describe("Gap and distance between rows, capped at a longest gap")
+    @damast.core.input({"delta_time": {"representation_type": float}, "delta_distance": {"representation_type": float}})
+    @damast.core.output({"capped_delta_time": {"representation_type": float, "unit": "s"},
+                         "capped_delta_distance": {"representation_type": float, "unit": "km"}})
+    def transform(self, df: AnnotatedDataFrame) -> AnnotatedDataFrame:
+        delta_time, delta_distance = self.get_name("delta_time"), self.get_name("delta_distance")
+        counted = pl.min_horizontal(pl.col(delta_time), pl.lit(self.max_gap_s))
+        df.lazyframe = df.lazyframe.with_columns(
+            counted.alias(self.get_name("capped_delta_time")),
+            (pl.col(delta_distance) * counted / pl.col(delta_time)).alias(self.get_name("capped_delta_distance")),
+        )
+        return df
+
+
+def kinematics_pipeline(name: str, base_dir: str | Path, *, group: str = "mmsi", time: str = "timestamp",
+                        lat: str = "latitude", lon: str = "longitude") -> DataProcessingPipeline:
+    """
+    The kinematics between consecutive positions of each vessel: ``delta_time`` (s), ``delta_distance``
+    (km), ``speed`` (km/h), the bearing to the next position ``course_heading`` (rad) - mapped away from
+    ``heading``, which AIS reports as the true heading - with its change ``delta_heading`` and
+    ``angular_velocity``.
+
+    A vessel's first position has no distance and its last no bearing - both are dropped.
+
+    :param name: Name of the pipeline
+    :param base_dir: Base directory of the pipeline
+    :param group: Column of the vessel
+    :param time: Column of the time
+    :param lat: Column of the latitude, in degrees
+    :param lon: Column of the longitude, in degrees
+    :return: The pipeline, e.g. to extend another one with
+    """
+    return (
+        DataProcessingPipeline(name=name, base_dir=base_dir)
+        .add("delta_time", AddDeltaTime(), name_mappings={"group": group, "time_column": time})
+        .add("delta_distance", DeltaDistance(x_shift=True, y_shift=True),
+             name_mappings={"group": group, "sort": time, "x": lat, "y": lon, "out": "delta_distance"})
+        .add("speed", Speed(), name_mappings={"delta_distance": "delta_distance", "delta_time": "delta_time"})
+        .add("course_heading", Heading(),
+             name_mappings={"group": group, "sort": time, "lat": lat, "lon": lon, "heading": "course_heading"})
+    )
+
+
+def kinematic_features_pipeline(name: str, base_dir: str | Path, max_gap_s: float = 300.0, *,
+                                group: str = "mmsi", time: str = "timestamp") -> DataProcessingPipeline:
+    """
+    The movement of a vessel as model inputs without its position - :data:`MOTION_FEATURES` and the
+    one-hot navigational status :data:`NAV_STATUS_FEATURES` - from the columns of
+    :func:`kinematics_pipeline` and the reported ``sog``, ``cog`` and ``nav_status``.
+
+    The same inputs as :class:`KinematicFeatures`, composed of generic steps:
+
+    - rows without a reported speed over ground (null or 102.3, 'not available') are dropped
+    - ``ml_speed``, ``ml_sog``: the derived and the reported speed, clipped and scaled (:class:`Rescale`)
+    - ``ml_delta_time``, ``ml_delta_distance``: the gap and the distance covered, capped at ``max_gap_s``
+      (:class:`CappedGap`)
+    - ``ml_delta_heading``, ``ml_angular_velocity``: the change of the bearing and its rate - taken one
+      row later (:class:`Lag`), as :class:`Heading`'s bearing points to the next position, so that an
+      input never depends on a later position
+    - ``ml_cog_sin``, ``ml_cog_cos``: the reported course, 0 for both if not available
+      (:class:`AngleComponents`)
+    - ``ml_nav_status_*``: the reported navigational status, one-hot (:class:`OneHot`)
+    - a missing motion input becomes 0 (:class:`AddUndefinedValue`)
+
+    The scales are fixed physical ones rather than statistics fitted to a dataset, so that every dataset
+    is transformed alike - a model trained on one source can be evaluated on another.
+
+    :param name: Name of the pipeline
+    :param base_dir: Base directory of the pipeline
+    :param max_gap_s: Longest gap between two rows that counts in full, in seconds
+    :param group: Column of the vessel
+    :param time: Column of the time
+    :return: The pipeline, e.g. to extend another one with
+    """
+    pipeline = (
+        DataProcessingPipeline(name=name, base_dir=base_dir)
+        .add("sog_available", Filter("!=", SOG_NOT_AVAILABLE), name_mappings={"x": "sog"})
+        .add("causal_delta_heading", Lag(1),
+             name_mappings={"group": group, "sort": time, "x": "delta_heading", "out": "causal_delta_heading"})
+        .add("capped_gap", CappedGap(max_gap_s=max_gap_s))
+        .add("causal_turn_rate", Ratio(),
+             name_mappings={"x": "causal_delta_heading", "y": "delta_time", "out": "causal_turn_rate"})
+    )
+    rescaled = {
+        "ml_speed": ("speed", Rescale(0, _SPEED_MAX_KMH, _SPEED_SCALE_KMH)),
+        "ml_sog": ("sog", Rescale(0, _SOG_MAX_KN, SOG_SCALE_KN)),
+        "ml_delta_time": ("capped_delta_time", Rescale(divisor=max_gap_s)),
+        "ml_delta_distance": ("capped_delta_distance", Rescale(divisor=_DISTANCE_SCALE_KM)),
+        "ml_delta_heading": ("causal_delta_heading", Rescale(divisor=math.pi)),
+        "ml_angular_velocity": ("causal_turn_rate", Rescale(-_TURN_RATE_MAX, _TURN_RATE_MAX, _TURN_RATE_MAX)),
+    }
+    for feature, (column, step) in rescaled.items():
+        pipeline.add(feature, step, name_mappings={"x": column, "out": feature})
+    pipeline.add("ml_cog", AngleComponents(unit="deg", lower=0, upper=360),
+                 name_mappings={"x": "cog", "sin": "ml_cog_sin", "cos": "ml_cog_cos"})
+
+    # 0...8 each, 9...14 (reserved) as 'other', anything else - 15 among them - as 'undefined'
+    status = {str(code): [code] for code in NAV_STATUS_CODES} | {"other": list(range(9, 15))}
+    columns = {f"{{{{x}}}}_{name}": f"ml_nav_status_{name}" for name in status}
+    columns["{{x}}_unmatched"] = "ml_nav_status_undefined"
+    pipeline.add("ml_nav_status", OneHot(status, unmatched=True), name_mappings={"x": "nav_status", **columns})
+
+    for feature in MOTION_FEATURES:
+        pipeline.add(f"{feature}_defined", AddUndefinedValue(0.0), name_mappings={"x": feature})
+    return pipeline

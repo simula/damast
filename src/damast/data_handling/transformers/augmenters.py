@@ -6,7 +6,7 @@ import logging
 from enum import Enum
 from logging import Logger, getLogger
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 import numpy.typing as npt
@@ -17,7 +17,9 @@ from sklearn.neighbors import BallTree
 import damast.core
 from damast.core import AnnotatedDataFrame
 from damast.core.dataprocessing import PipelineElement
+from damast.core.metadata import DataSpecification
 from damast.core.types import DataFrame, XDataFrame
+from damast.data_handling.transformers.filters import OPERATORS, Filter
 from damast.utils import fromisoformat
 from damast.utils.time import Time
 
@@ -26,10 +28,16 @@ __all__ = [
     "AddLocalIndex",
     "AddTimestamp",
     "AddUndefinedValue",
+    "AngleComponents",
     "BallTreeAugmenter",
+    "Indicator",
     "JoinDataFrameByColumn",
+    "Lag",
     "MultiplyValue",
+    "OneHot",
     "ParseTimestamp",
+    "Ratio",
+    "Rescale",
     "SphericalKDTreeAugmenter"
 ]
 
@@ -450,5 +458,261 @@ class ChangeTypeColumn(PipelineElement):
 
         df.lazyframe = df.lazyframe.with_columns(
             pl.col(input_mapped_name).cast(self.new_type).alias(output_mapped_name)
+        )
+        return df
+
+
+class Rescale(PipelineElement):
+    """
+    A column clipped to a range and divided by a scale, as a new Float64 column ``out``.
+
+    With fixed bounds and scale rather than statistics fitted to a dataset, every dataset is rescaled
+    alike - e.g. model inputs of order 1 from physical quantities.
+
+    Example:
+
+        .. highlight:: python
+        .. code-block:: python
+
+            # a speed in km/h, at most 100, in units of 50 km/h
+            pipeline.add("ml_speed", Rescale(lower=0, upper=100, divisor=50),
+                         name_mappings={"x": "speed", "out": "ml_speed"})
+
+    :param lower: Lower bound of the clip, or None for none
+    :param upper: Upper bound of the clip, or None for none
+    :param divisor: The clipped value is divided by this
+    :raise ValueError: If the divisor is 0
+    """
+    lower: float | None
+    upper: float | None
+    divisor: float
+
+    def __init__(self, lower: float | None = None, upper: float | None = None, divisor: float = 1.0):
+        if divisor == 0:
+            raise ValueError(f"{self.__class__.__name__}.__init__: the divisor must not be 0")
+        self.lower = lower
+        self.upper = upper
+        self.divisor = divisor
+
+    @damast.core.describe("Clip a column to a range and divide it by a scale")
+    @damast.core.input({"x": {}})
+    @damast.core.output({"out": {"representation_type": float}})
+    def transform(self, df: AnnotatedDataFrame) -> AnnotatedDataFrame:
+        value = pl.col(self.get_name("x"))
+        if self.lower is not None or self.upper is not None:
+            value = value.clip(self.lower, self.upper)
+        df.lazyframe = df.lazyframe.with_columns(
+            (value / self.divisor).cast(pl.Float64).alias(self.get_name("out"))
+        )
+        return df
+
+
+class Lag(PipelineElement):
+    """
+    A column's value ``periods`` rows earlier in the same group, as a new column ``out`` - null where
+    the group has no such row.
+
+    E.g. a quantity that a row derives from the next row, taken one row later, so that it only depends
+    on what is known at the row.
+
+    :param periods: Number of rows to look back; a negative number looks ahead
+    """
+    periods: int
+
+    def __init__(self, periods: int = 1):
+        self.periods = periods
+
+    @damast.core.describe("A column's value some rows earlier in the same group")
+    @damast.core.input({"group": {}, "sort": {}, "x": {}})
+    @damast.core.output({"out": {}})
+    def transform(self, df: AnnotatedDataFrame) -> AnnotatedDataFrame:
+        group, sort = self.get_name("group"), self.get_name("sort")
+        df.lazyframe = df.lazyframe.sort(group, sort).with_columns(
+            pl.col(self.get_name("x")).shift(self.periods).over(group).alias(self.get_name("out"))
+        )
+        return df
+
+
+class Ratio(PipelineElement):
+    """
+    The ratio of two columns ``x / y``, as a new Float64 column ``out``.
+
+    A division by 0 gives an infinite value (or NaN for 0 / 0), as in polars.
+    """
+
+    @damast.core.describe("Ratio of two columns")
+    @damast.core.input({"x": {}, "y": {}})
+    @damast.core.output({"out": {"representation_type": float}})
+    def transform(self, df: AnnotatedDataFrame) -> AnnotatedDataFrame:
+        df.lazyframe = df.lazyframe.with_columns(
+            (pl.col(self.get_name("x")) / pl.col(self.get_name("y"))).cast(pl.Float64).alias(self.get_name("out"))
+        )
+        return df
+
+
+class Indicator(Filter):
+    """
+    Whether a column satisfies a comparison, as a new Float64 column ``out`` of 1.0 or 0.0 - e.g. one
+    column of a one-hot encoding.
+
+    The comparison is that of :class:`damast.data_handling.transformers.filters.Filter`, which keeps the
+    rows this marks with 1.0. A missing value - for which the comparison is undefined - is marked with
+    ``missing``.
+
+    Example:
+
+        .. highlight:: python
+        .. code-block:: python
+
+            pipeline.add("moored", Indicator("==", 5), name_mappings={"x": "nav_status", "out": "is_moored"})
+            pipeline.add("unknown", Indicator("not in", list(range(15)), missing=1.0),
+                         name_mappings={"x": "nav_status", "out": "status_unknown"})
+
+    :param operator: The comparison, see :data:`damast.data_handling.transformers.filters.OPERATORS`
+    :param value: The value to compare against, or the values to test membership in
+    :param missing: The mark of a missing value
+    """
+    missing: float
+
+    def __init__(self, operator: str, value: Any, missing: float = 0.0):
+        super().__init__(operator=operator, value=value)
+        self.missing = missing
+
+    @damast.core.describe("Mark whether a column satisfies a comparison")
+    @damast.core.input({"x": {}})
+    @damast.core.output({"out": {"representation_type": float}})
+    def transform(self, df: AnnotatedDataFrame) -> AnnotatedDataFrame:
+        mapped_name = self.get_name("x")
+        self._validate_value_type(df=df, column=mapped_name)
+        satisfied = OPERATORS[self.operator](pl.col(mapped_name), self.value)
+        df.lazyframe = df.lazyframe.with_columns(
+            pl.when(pl.col(mapped_name).is_null()).then(pl.lit(self.missing))
+            .otherwise(satisfied.cast(pl.Float64))
+            .cast(pl.Float64)
+            .alias(self.get_name("out"))
+        )
+        return df
+
+
+class OneHot(PipelineElement):
+    """
+    A one-hot encoding of a column ``x``: a new Float64 column ``{{x}}_<name>`` per category, 1.0 where the
+    value is one of the category's values and 0.0 elsewhere - and, with ``unmatched``, a column
+    ``{{x}}_unmatched`` for a missing value or any value of no category.
+
+    The output columns follow from the categories, so the step declares them itself rather than in its
+    ``@output`` decorator. As any output pattern, ``{{x}}_<name>`` resolves to the (mapped) name of ``x``,
+    and a name mapping from the pattern itself renames one column.
+
+    Example:
+
+        .. highlight:: python
+        .. code-block:: python
+
+            # AIS navigational status: 0...8 each, 9...14 reserved, anything else 'not defined'
+            categories = {str(code): [code] for code in range(9)} | {"other": list(range(9, 15))}
+            pipeline.add("status", OneHot(categories, unmatched=True),
+                         name_mappings={"x": "nav_status", "{{x}}_unmatched": "nav_status_undefined"})
+            # -> nav_status_0, ..., nav_status_8, nav_status_other, nav_status_undefined
+
+    :param categories: Per category its name and its values; a value belongs to one category at most
+    :param unmatched: Whether to add the column ``{{x}}_unmatched``
+    :raise ValueError: If a value belongs to two categories, or a category is named 'unmatched' while
+        ``unmatched`` is set
+    """
+    #: Suffix of the column of a missing value or a value of no category
+    UNMATCHED: ClassVar[str] = "unmatched"
+
+    categories: dict[str, list[Any]]
+    unmatched: bool
+
+    def __init__(self, categories: dict[str, list[Any]], unmatched: bool = False):
+        values = [v for category in categories.values() for v in category]
+        if len(values) != len(set(values)):
+            raise ValueError(f"{self.__class__.__name__}: a value belongs to two categories in {categories}")
+        if unmatched and self.UNMATCHED in categories:
+            raise ValueError(f"{self.__class__.__name__}: a category is named '{self.UNMATCHED}',"
+                             f" as the column of unmatched values")
+        self.categories = categories
+        self.unmatched = unmatched
+
+    @property
+    def patterns(self) -> list[str]:
+        """The output columns as declared: ``{{x}}_<name>`` per category, then ``{{x}}_unmatched``."""
+        names = [*self.categories, *([self.UNMATCHED] if self.unmatched else [])]
+        return [f"{{{{x}}}}_{name}" for name in names]
+
+    @property
+    def declared_names(self) -> set[str]:
+        """The declared names, with the output patterns - so that a name mapping can rename a column."""
+        return super().declared_names | set(self.patterns)
+
+    @property
+    def output_specs(self) -> list[DataSpecification]:
+        """A Float64 column per pattern, its name resolved."""
+        return DataSpecification.from_requirements(
+            requirements={self.get_name(pattern): {"representation_type": float} for pattern in self.patterns})
+
+    @damast.core.describe("One-hot encode a column")
+    @damast.core.input({"x": {}})
+    @damast.core.output({})
+    def transform(self, df: AnnotatedDataFrame) -> AnnotatedDataFrame:
+        x = pl.col(self.get_name("x"))
+        encoded = [x.is_in(values).fill_null(False) for values in self.categories.values()]
+        if self.unmatched:
+            listed = [v for values in self.categories.values() for v in values]
+            encoded.append(x.is_null() | ~x.is_in(listed))
+        df.lazyframe = df.lazyframe.with_columns(
+            [e.cast(pl.Float64).alias(self.get_name(pattern))
+             for e, pattern in zip(encoded, self.patterns, strict=True)])
+        return df
+
+
+class AngleComponents(PipelineElement):
+    """
+    The sine and cosine of an angle, as new Float64 columns ``sin`` and ``cos`` - both 0 where the angle
+    is missing or outside ``[lower, upper)``, e.g. a course reported as 'not available'.
+
+    Unlike the angle itself, the two are continuous where the angle wraps around.
+
+    Example:
+
+        .. highlight:: python
+        .. code-block:: python
+
+            # AIS reports a course over ground of 360 for 'not available'
+            pipeline.add("course", AngleComponents(unit="deg", lower=0, upper=360),
+                         name_mappings={"x": "cog", "sin": "cog_sin", "cos": "cog_cos"})
+
+    :param unit: Unit of the angle, ``"deg"`` or ``"rad"``
+    :param lower: Lowest valid angle, or None for no bound
+    :param upper: Valid angles are below this, or None for no bound
+    :raise ValueError: If the unit is neither ``"deg"`` nor ``"rad"``
+    """
+    unit: str
+    lower: float | None
+    upper: float | None
+
+    def __init__(self, unit: str = "rad", lower: float | None = None, upper: float | None = None):
+        if unit not in ("deg", "rad"):
+            raise ValueError(f"{self.__class__.__name__}.__init__: unit must be 'deg' or 'rad', not '{unit}'")
+        self.unit = unit
+        self.lower = lower
+        self.upper = upper
+
+    @damast.core.describe("Sine and cosine of an angle")
+    @damast.core.input({"x": {}})
+    @damast.core.output({"sin": {"representation_type": float}, "cos": {"representation_type": float}})
+    def transform(self, df: AnnotatedDataFrame) -> AnnotatedDataFrame:
+        angle = pl.col(self.get_name("x"))
+        valid = angle.is_not_null()
+        if self.lower is not None:
+            valid = valid & (angle >= self.lower)
+        if self.upper is not None:
+            valid = valid & (angle < self.upper)
+        radians = angle.radians() if self.unit == "deg" else angle
+        df.lazyframe = df.lazyframe.with_columns(
+            pl.when(valid).then(radians.sin()).otherwise(0.0).cast(pl.Float64).alias(self.get_name("sin")),
+            pl.when(valid).then(radians.cos()).otherwise(0.0).cast(pl.Float64).alias(self.get_name("cos")),
         )
         return df

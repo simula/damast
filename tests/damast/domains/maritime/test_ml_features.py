@@ -14,6 +14,8 @@ from damast.domains.maritime.transformers.features import (
     NAV_STATUS_FEATURES,
     KinematicFeatures,
     TrackCoordinates,
+    kinematic_features_pipeline,
+    kinematics_pipeline,
 )
 
 START = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
@@ -130,3 +132,40 @@ def test_offset_position_undoes_a_step_of_the_track(tmp_path):
     new_lat, new_lon = offset_position(lat[0], lon[0], out["track_east_km"][1], out["track_north_km"][1])
 
     assert (new_lat, new_lon) == pytest.approx((lat[1], lon[1]))
+
+
+def _ais_tracks(seed: int = 7) -> pl.DataFrame:
+    """Three vessels with the cases KinematicFeatures handles: missing or unavailable speed and course,
+    unknown statuses, long gaps, repeated positions."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for mmsi in (1, 2, 3):
+        t, lat, lon = START, 60.0 + mmsi, 179.9 if mmsi == 3 else 5.0
+        for i in range(60):
+            t += datetime.timedelta(seconds=float(rng.choice([10, 60, 120, 900])))
+            if i % 13 != 5:  # now and then the position repeats
+                lat += rng.normal(0.002, 0.001)
+                lon = (lon + rng.normal(0.003, 0.002) + 180) % 360 - 180
+            rows.append({
+                "mmsi": mmsi, "timestamp": t, "latitude": lat, "longitude": lon,
+                "sog": rng.choice([float(rng.uniform(0, 70)), None, 102.3, float("nan")], p=[0.85, 0.05, 0.05, 0.05]),
+                "cog": rng.choice([float(rng.uniform(0, 360)), None, 360.0, -1.0], p=[0.85, 0.05, 0.05, 0.05]),
+                "nav_status": rng.choice([0, 1, 5, 7, 8, 9, 12, 14, 15, 20, None]),
+            })
+    return pl.DataFrame(rows, schema_overrides={"sog": pl.Float64, "cog": pl.Float64, "nav_status": pl.Int64})
+
+
+def test_the_composed_pipeline_gives_the_inputs_of_kinematic_features(tmp_path):
+    kinematics = kinematics_pipeline("kinematics", tmp_path).transform(df=_adf(_ais_tracks())).collect()
+
+    reference = DataProcessingPipeline(name="reference", base_dir=tmp_path).add(
+        "kinematic", KinematicFeatures(max_gap_s=300.0), name_mappings={"group": "mmsi", "sort": "timestamp"}
+    ).transform(df=_adf(kinematics)).collect()
+    composed = kinematic_features_pipeline("composed", tmp_path, max_gap_s=300.0).transform(
+        df=_adf(kinematics)).collect()
+
+    assert len(composed) == len(reference) > 100
+    assert composed.select("mmsi", "timestamp").equals(reference.select("mmsi", "timestamp"))
+    for name in MOTION_FEATURES + NAV_STATUS_FEATURES:
+        assert composed.schema[name] == pl.Float64, name
+        np.testing.assert_array_equal(composed[name].to_numpy(), reference[name].to_numpy(), err_msg=name)

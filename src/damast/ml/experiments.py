@@ -22,7 +22,6 @@ from damast.core.types import DataFrame
 from damast.data_handling.accessors import (
     GroupSequenceAccessor,
     GroupWindowAccessor,
-    _parse_duration,
     partition_sizes,
 )
 from damast.ml import keras
@@ -30,6 +29,7 @@ from damast.ml import losses  # registers damast's losses, so that a training ca
 from damast.ml.evaluation import classification_metrics, forecast_metrics, gaussian_metrics, skill_scores
 from damast.ml.models.base import BaseModel, ModelInstanceDescription
 from damast.utils import set_random_seed
+from damast.utils.time import Duration
 
 basicConfig()
 _log: Logger = getLogger(__name__)
@@ -44,6 +44,7 @@ __all__ = [
     "TrainingParameters"
 ]
 
+DAMAST_EXPERIMENT_REPORT = "experiment-report.yaml"
 
 class TrainingParameters(NamedTuple):
     epochs: int = 10
@@ -938,7 +939,7 @@ class Experiment:
         if isinstance(self.learning_task, TemporalForecastTask):
             # in seconds for a duration string, otherwise in the unit of the timestamp column
             horizon = self.learning_task.forecast_horizon
-            horizon = _parse_duration(horizon).total_seconds() if isinstance(horizon, str) else float(horizon)
+            horizon = Duration.from_string(horizon).total_seconds() if isinstance(horizon, str) else float(horizon)
             step_duration = horizon / self.learning_task.forecast_length
         return forecast_metrics(y_true, y_pred, targets=self.learning_task.targets, step_duration=step_duration)
 
@@ -991,7 +992,7 @@ class Experiment:
             per model; the predictions are next to it, per model
         """
         run_dir = cls.validate_experiment_dir(run_dir)
-        experiment = cls.from_file(Path(run_dir) / "experiment-report.yaml")
+        experiment = cls.from_file(Path(run_dir) / DAMAST_EXPERIMENT_REPORT)
         task = experiment.learning_task
         if not isinstance(task, _WINDOW_TASKS):
             raise NotImplementedError(f"{cls.__name__}.evaluate_experiment: only for a window task,"
@@ -1145,7 +1146,7 @@ class Experiment:
         self._timestamp = datetime.datetime.now(datetime.timezone.utc)
 
         if report_filename is None:
-            filename = experiment_dir / "experiment-report.yaml"
+            filename = experiment_dir / DAMAST_EXPERIMENT_REPORT
         else:
             filename = report_filename
 

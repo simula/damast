@@ -5,17 +5,16 @@ Module for creating generators for accessing sequences of data from a DataFrame
 import logging
 import numbers
 import random
-import re
 import sys
 import time
 from datetime import timedelta
 from typing import Any
 
-import keras.utils
 import numpy as np
 import pandas as pd
 import polars as pl
 
+from damast.utils.time import Duration  # noqa: F401 - kept for its users
 from damast.core.types import DataFrame, XDataFrame
 from damast.ml import keras
 
@@ -54,34 +53,6 @@ def _check_single_dtype(df: DataFrame, columns: list[str], kind: str, owner: str
             raise ValueError(f"{owner}:"
                              f" {kind} {columns} do not have a consistent (single) datatype,"
                              f" got {datatypes}")
-
-
-_DURATION_TOKEN = re.compile(r"(\d+)(us|ms|s|m|h|d|w)")
-_DURATION_UNITS = {
-    "us": timedelta(microseconds=1),
-    "ms": timedelta(milliseconds=1),
-    "s": timedelta(seconds=1),
-    "m": timedelta(minutes=1),
-    "h": timedelta(hours=1),
-    "d": timedelta(days=1),
-    "w": timedelta(weeks=1),
-}
-
-
-def _parse_duration(value: str) -> timedelta:
-    """
-    Parse a polars-style duration string, e.g. ``"30m"`` or ``"1h30m"``.
-
-    Supported units are ``us``, ``ms``, ``s``, ``m``, ``h``, ``d`` and ``w``.
-
-    :param value: The duration string
-    :return: The duration
-    """
-    tokens = _DURATION_TOKEN.findall(value)
-    if not tokens or "".join(number + unit for number, unit in tokens) != value:
-        raise ValueError(f"Invalid duration '{value}': expected e.g. '30m' or '1h30m',"
-                         f" with units {list(_DURATION_UNITS)}")
-    return sum((int(number) * _DURATION_UNITS[unit] for number, unit in tokens), timedelta())
 
 
 def _log_steps_per_epoch(steps_per_epoch: int):
@@ -796,7 +767,7 @@ class GroupWindowAccessor(_GroupAccessorBase):
         dtype = XDataFrame(self.df).dtype(self.timestamp_column)
         if isinstance(dtype, pl.Datetime):
             if isinstance(value, str):
-                value = _parse_duration(value)
+                value = Duration.from_string(value)
             if not isinstance(value, timedelta):
                 raise ValueError(f"{owner}: {name} must be a timedelta or duration string (e.g. '30m'),"
                                  f" since '{self.timestamp_column}' is {dtype} - got {value!r}")

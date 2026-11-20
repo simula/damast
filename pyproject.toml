@@ -104,6 +104,13 @@ ml = [
     # END backends
 ]
 
+# a model as ONNX (damast.onnx): onnxruntime to predict; onnx and onnxscript to export with the torch backend
+onnx = [
+    "onnx",
+    "onnxruntime",
+    "onnxscript",
+]
+
 cuda = [
     "cudf",
     "polars[gpu]",

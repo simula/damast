@@ -12,7 +12,7 @@ from datetime import timedelta
 from pathlib import Path
 from tempfile import gettempdir
 
-from damast.data_handling.accessors import _parse_duration
+from damast.utils.time import Duration
 from damast.ml import keras
 from damast.ml.models.base import BaseModel
 
@@ -22,7 +22,7 @@ __all__ = ["ConstantPosition", "ConstantVelocity"]
 def _in_seconds(duration: str | timedelta | float) -> float:
     """A duration string or timedelta in seconds - a number is taken as it is."""
     if isinstance(duration, str):
-        duration = _parse_duration(duration)
+        duration = Duration.from_string(duration)
     if isinstance(duration, timedelta):
         return duration.total_seconds()
     return float(duration)

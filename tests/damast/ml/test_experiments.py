@@ -835,3 +835,53 @@ def test_the_evaluated_variance_is_bounded_as_the_loss_bounds_it(tmp_path):
     predictions = pl.read_parquet(run_dir / "OverconfidentGaussianStepBaseline-bounded" / "predictions-test.parquet")
     largest = math.exp(GaussianNLL().max_log_variance / 2)
     assert predictions["predicted_std_track_east_km_1"].to_list() == pytest.approx([largest] * predictions.height)
+
+
+# --- a model as ONNX
+
+def test_an_exported_model_predicts_as_trained_without_its_class(tmp_path):
+    import numpy as np
+    import yaml
+
+    from damast.domains.maritime.transformers import TrackCoordinates
+    from damast.ml.models.baselines import ConstantPosition
+    from damast.onnx import DESCRIPTION_FILENAME, OnnxModel, export_onnx
+
+    dataset = _temporal_dataset(tmp_path / "test.parquet")
+    pipeline = DataProcessingPipeline(name="tracks", base_dir=tmp_path) \
+        .add("track", TrackCoordinates(), name_mappings={"group": "mmsi", "sort": "date_time_utc"})
+    targets = ["track_east_km", "track_north_km"]
+    task = TemporalForecastTask(
+        label="mixed", pipeline=pipeline, features=targets, targets=targets,
+        models=[ModelInstanceDescription(ConstantPosition, {"forecast_length": 2}),
+                ModelInstanceDescription(OwnGaussianStepBaseline, {"forecast_length": 2})],
+        group_column="mmsi", timestamp_column="date_time_utc",
+        window="10m", sequence_length=5, forecast_horizon="4m", forecast_length=2,
+        max_gap="5m", target_reference="last_input",
+        training_parameters=TrainingParameters(epochs=1, steps_per_epoch=2, validation_steps=1, optimizer="adam",
+                                               learning_rate=0.01))
+    experiment = Experiment(learning_task=task, input_data=dataset, output_directory=tmp_path,
+                            batch_size=16, evaluation_steps=None, seed=7, max_evaluation_windows=50)
+    run_dir = Path(experiment.run()).parent
+    windows = np.random.default_rng(0).random((3, 5, 2)).astype(np.float32)
+
+    for trained in experiment._trained_models:
+        exported = OnnxModel(export_onnx(run_dir, trained.name, tmp_path / "onnx" / trained.name))
+
+        trained.load_best_weights()
+        expected = trained.model.predict(windows, verbose=0)
+        np.testing.assert_allclose(exported.predict(windows), expected, atol=1e-5)
+        # any batch size, not just the traced one
+        np.testing.assert_allclose(exported.predict(windows[:1]), expected[:1], atol=1e-5)
+        probabilistic = isinstance(trained, OwnGaussianStepBaseline)
+        assert (exported.name, exported.source_run, exported.probabilistic) == (trained.name, run_dir.name, probabilistic)
+        assert exported.log_variance_bounds == ((-10.0, 10.0) if probabilistic else None)
+        assert (exported.task.window, exported.task.forecast_length, exported.task.targets) == ("10m", 2, targets)
+        # the model is the ONNX graph - the description names no model class
+        description = yaml.safe_load((tmp_path / "onnx" / trained.name / DESCRIPTION_FILENAME).read_text())
+        assert description["learning_task"]["models"] == []
+
+    rows = exported.task.pipeline.transform(df=AnnotatedDataFrame.from_file(dataset)).collect()
+    assert set(targets) <= set(rows.columns)
+    with pytest.raises(ValueError, match="has no model 'Missing-mixed'"):
+        export_onnx(run_dir, "Missing-mixed", tmp_path / "missing")
