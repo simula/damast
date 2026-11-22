@@ -77,17 +77,21 @@ class ShipType:
         "hsc": "high_speed_craft",
         "towing_long_wide": "towing_large",
         "dredging": "dredging_or_underwater_ops",
+        "dredging_underwater_ops": "dredging_or_underwater_ops",
         "diving": "diving_ops",
+        "diving_operations": "diving_ops",
         "military": "military_ops",
         "pleasure": "pleasure_craft",
         "pilot": "pilot_vessel",
         "sar": "search_and_rescue",
         "port_tender": "port_tender",
         "anti_pollution": "anti_pollution_equipment",
+        "spare": "spare_local_vessel_1",
         "spare_1": "spare_local_vessel_1",
         "spare_2": "spare_local_vessel_2",
         "medical": "medical_transport",
         "not_party_to_conflict": "non_combatant",
+        "noncombatant_rr_res_18": "non_combatant",
     }
 
     #: Cargo hazard subdivisions, as the offset from a category's base code
