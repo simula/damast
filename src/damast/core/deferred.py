@@ -76,8 +76,10 @@ class PendingQueries:
         """
         if other is self or other.done:
             return
+
         while other._absorbed_by is not None:
             other = other._absorbed_by
+
         self._entries = other._entries + self._entries
         self._on_complete = other._on_complete + self._on_complete
         other._entries, other._on_complete = [], []
@@ -115,18 +117,25 @@ class PendingQueries:
         """
         if self._absorbed_by is not None:
             return self._absorbed_by.run(*outputs)
+
         if self.done:
             return polars.collect_all(list(outputs), engine=default_engine()) if outputs else []
+
         self._done = True
 
-        queries = [query for deferred, _, _ in self._entries for query in deferred.queries]
+        # Take the 'old' lists out of self before running, and reset with fresh list objects - so run() never uses the old again
+        # if 'self' kept them, every plan of the run (and anything its UDFs capture) would stay alive as long as 'self'
+        entries, self._entries = self._entries, []
+        on_complete, self._on_complete = self._on_complete, []
+
+        queries = [query for deferred, _, _ in entries for query in deferred.queries]
         if not queries and not outputs:
             results = []
         else:
             results = polars.collect_all([*queries, *outputs], engine=default_engine())
 
         position = 0
-        for deferred, on_value, label in self._entries:
+        for deferred, on_value, label in entries:
             count = len(deferred.queries)
             try:
                 on_value(deferred.finish(results[position:position + count]))
@@ -134,7 +143,7 @@ class PendingQueries:
                 raise RuntimeError(f"{label}: {e}" if label else str(e)) from e
             position += count
 
-        for callback in self._on_complete:
+        for callback in on_complete:
             callback()
         return results[position:]
 
