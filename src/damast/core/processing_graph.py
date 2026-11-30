@@ -295,6 +295,11 @@ class ProcessingGraph:
         return joins
 
     def __getattr__(self, name):
+        # Unpickling and copy.copy skip __init__, so _graph may not be set yet; reading self._graph
+        # below would then call this method again, forever
+        if name == "_graph":
+            raise AttributeError(name)
+
         # forward calls to the underlying graph
         return getattr(self._graph, name)
 
