@@ -41,6 +41,7 @@ classifiers = [
 dependencies = [
     "astropy",
     "cloudpickle",
+    "healpix",
     "iso8601;python_version<'3.11'",
     "jinja2",
     "matplotlib",

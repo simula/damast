@@ -10,6 +10,18 @@ NAVIGATIONAL_STATUS_ALIASES: dict[str, str] = {
     "reserved_for_future_amendment_hsc": "_RESERVED_FOR_FUTURE__HAZARDOUS_GOODS_0",
     "reserved_for_future_amendment_wig": "_RESERVED_FOR_FUTURE__HAZARDOUS_GOODS_1",
     "ais_sart_active": "AIS_SART__MOB_AIS__EPIRB_AIS",
+    "ais_sart": "AIS_SART__MOB_AIS__EPIRB_AIS",
+    "ais_sart_mob_epirb": "AIS_SART__MOB_AIS__EPIRB_AIS",
+    "restricted_manoeuvrability": "RestrictedManeuverability",
+    "restricted_manoeuverability": "RestrictedManeuverability",
+    "constrained_by_draught": "ConstrainedByHerDraught",
+    "reserved_hsc": "_RESERVED_FOR_FUTURE__HAZARDOUS_GOODS_0",
+    "reserved_wig": "_RESERVED_FOR_FUTURE__HAZARDOUS_GOODS_1",
+    "reserved": "_RESERVED_FOR_FUTURE_USE",
+    "towing_astern": "Power_DrivenVesselTowingAstern",
+    "pushing_ahead_towing_alongside": "Power_DrivenVesselPushingAheadOrTowingAlongside",
+    "not_defined": "Undefined",
+    "unknown": "Undefined",
 }
 
 
