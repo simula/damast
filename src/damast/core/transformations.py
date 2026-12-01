@@ -730,6 +730,16 @@ class PipelineElement(Transformer):
         names.update(spec.name for spec in getattr(self.transform, DECORATED_OUTPUT_SPECS, []))
         return names
 
+    def dropped_columns(self) -> list[str]:
+        """
+        Columns this step removes although its output does not declare them exclusively - e.g. a
+        list given as a parameter. Removing any other input column fails the output check of
+        :func:`damast.core.decorators.output`.
+
+        :return: Names of the removed columns, none by default
+        """
+        return []
+
     @property
     def exclusive_output(self) -> bool:
         """Whether the output consists of exactly :attr:`output_specs`, see :func:`damast.core.decorators.output`"""

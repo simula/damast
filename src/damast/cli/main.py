@@ -34,9 +34,8 @@ else:
 
 class MainParser(ArgumentParser):
 
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.description = "damast - data processing with annotation"
+    def __init__(self, description: str = "damast - data processing with annotation", **kwargs):
+        super().__init__(description=description, **kwargs)
 
         self.add_argument("-w", "--workdir", default=str(Path(".").resolve()))
         self.add_argument("-v", "--verbose", action="store_true")
@@ -59,6 +58,31 @@ class MainParser(ArgumentParser):
                                  ):
         parser = self.subparsers.add_parser(subcommand, help=help)
         parser_klass(parser=parser)
+
+    def run(self):
+        """
+        Parse the command line and run the selected subcommand - shared by the domain CLIs, e.g. 'damast-maritime'.
+        """
+        args = self.parse_args()
+        if args.version:
+            print(f"damast {damast_version}")
+            sys.exit(0)
+
+        for current_logger in [logging.getLogger(x) for x in logging.root.manager.loggerDict]:
+            if current_logger.name.startswith("damast"):
+                current_logger.setLevel(logging.getLevelName(args.log_level))
+
+        if hasattr(args, "active_subparser"):
+            try:
+                args.active_subparser.execute(args)
+            except Exception as e:
+                if args.verbose:
+                    tb.print_exception(e)
+                else:
+                    print(f"\033[91mError: {e}\033[00m")
+                sys.exit(1)
+        else:
+            self.print_help()
 
 
 def run():
@@ -102,27 +126,7 @@ def run():
                                          help="Watch directories for completed files and run a configured command on each",
                                          parser_klass=DataWatchParser)
 
-
-    args = main_parser.parse_args()
-    if args.version:
-        print(f"damast {damast_version}")
-        sys.exit(0)
-
-    for current_logger in [logging.getLogger(x) for x in logging.root.manager.loggerDict]:
-        if current_logger.name.startswith("damast"):
-            current_logger.setLevel(logging.getLevelName(args.log_level))
-
-    if hasattr(args, "active_subparser"):
-        try:
-            args.active_subparser.execute(args)
-        except Exception as e:
-            if args.verbose:
-                tb.print_exception(e)
-            else:
-                print(f"\033[91mError: {e}\033[00m")
-            sys.exit(1)
-    else:
-        main_parser.print_help()
+    main_parser.run()
 
 
 if __name__ == "__main__":

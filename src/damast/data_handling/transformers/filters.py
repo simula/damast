@@ -18,6 +18,7 @@ from damast.core.dataprocessing import PipelineElement
 from damast.core.types import XDataFrame
 
 __all__ = [
+    "DropColumns",
     "DropMissingOrNan",
     "Filter",
     "FilterWithin",
@@ -36,6 +37,29 @@ MEMBERSHIP_OPERATORS = ["in", "not in"]
 
 #: Operators that are meaningful for a boolean value
 EQUALITY_OPERATORS = ["==", "!=", "<>"]
+
+
+class DropColumns(PipelineElement):
+    """
+    Drop the given columns, those missing from the data are ignored.
+
+    The columns are a parameter, so the saved pipeline records exactly which were dropped.
+
+    Args:
+        columns: Names of the columns to drop
+    """
+
+    def __init__(self, columns: list[str]):
+        self.columns = list(columns)
+
+    def dropped_columns(self) -> list[str]:
+        return self.columns
+
+    @damast.core.describe("Drop the given columns")
+    @damast.core.input({})
+    @damast.core.output({})
+    def transform(self, df: AnnotatedDataFrame) -> AnnotatedDataFrame:
+        return df.drop([c for c in self.columns if c in df.column_names])
 
 
 class DropMissingOrNan(PipelineElement):
