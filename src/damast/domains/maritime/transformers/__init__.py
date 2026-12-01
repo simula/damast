@@ -5,10 +5,9 @@ from .features import (
     DeltaDistance,
     Heading,
     KinematicFeatures,
+    KinematicsPipeline,
     Speed,
     TrackCoordinates,
-    kinematic_features_pipeline,
-    kinematics_pipeline,
 )
 from .mmsi_pattern_classifier import MMSIPatternClassifier
 
@@ -21,9 +20,8 @@ __all__ = [
     "DeltaDistance",
     "Heading",
     "KinematicFeatures",
+    "KinematicsPipeline",
     "MMSIPatternClassifier",
     "Speed",
     "TrackCoordinates",
-    "kinematic_features_pipeline",
-    "kinematics_pipeline",
 ]

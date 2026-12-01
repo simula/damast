@@ -6,7 +6,7 @@ from astropy import units
 
 from damast.core.dataframe import AnnotatedDataFrame
 from damast.core.dataprocessing import DataProcessingPipeline
-from damast.data_handling.transformers import Healpix, healpix_ids
+from damast.data_handling.transformers import Healpix
 
 NSIDE = 1024
 NAN = float("nan")
@@ -29,7 +29,7 @@ POSITIONS = {
 def test_a_position_has_a_pixel_only_on_the_globe(name):
     latitude, longitude, valid = POSITIONS[name]
 
-    (pixel,) = healpix_ids(np.array([latitude]), np.array([longitude]), NSIDE).to_list()
+    (pixel,) = Healpix.pixel_ids(np.array([latitude]), np.array([longitude]), NSIDE).to_list()
 
     if valid:
         assert pixel == healpix.ang2pix(NSIDE, longitude, latitude, nest=True, lonlat=True)
@@ -41,7 +41,7 @@ def test_the_pixels_of_a_batch_with_bad_positions_keep_their_place():
     latitude = np.array([60.0, 91.0, 61.0, NAN, 62.0])
     longitude = np.array([5.0, 181.0, 6.0, 5.0, 7.0])
 
-    pixels = healpix_ids(latitude, longitude, NSIDE).to_list()
+    pixels = Healpix.pixel_ids(latitude, longitude, NSIDE).to_list()
 
     expected = healpix.ang2pix(NSIDE, longitude[[0, 2, 4]], latitude[[0, 2, 4]], nest=True, lonlat=True)
     assert [pixels[i] for i in (0, 2, 4)] == list(expected)
@@ -52,8 +52,8 @@ def test_the_nested_parent_is_the_pixel_at_half_the_resolution():
     rng = np.random.default_rng(0)
     latitude, longitude = rng.uniform(-89, 89, 100), rng.uniform(-180, 180, 100)
 
-    fine = healpix_ids(latitude, longitude, NSIDE).to_numpy()
-    coarse = healpix_ids(latitude, longitude, NSIDE // 2).to_numpy()
+    fine = Healpix.pixel_ids(latitude, longitude, NSIDE).to_numpy()
+    coarse = Healpix.pixel_ids(latitude, longitude, NSIDE // 2).to_numpy()
 
     np.testing.assert_array_equal(fine >> 2, coarse)
 

@@ -1,7 +1,7 @@
 """
 A trained model as ONNX, to predict without the code that defined and trained it.
 
-:func:`export_onnx` writes one model of an experiment's run, with its best weights, as ``model.onnx`` -
+:meth:`OnnxModel.export` writes one model of an experiment's run, with its best weights, as ``model.onnx`` -
 next to ``onnx-model.yaml``: the run's learning task without its models, and whether the model forecasts
 a normal distribution. :class:`OnnxModel` loads such a directory and predicts with onnxruntime. It needs
 neither keras nor the package of the model's class - only damast's pipelines and the transformers they
@@ -11,7 +11,7 @@ Export needs ``damast[ml,onnx]`` and the package of the model's class; predictio
 
 Example::
 
-    export_onnx("results/20261022-153833-forecast", "DeadReckoning-forecast", "models/dead-reckoning")
+    OnnxModel.export("results/20261022-153833-forecast", "DeadReckoning-forecast", "models/dead-reckoning")
 
     model = OnnxModel("models/dead-reckoning")
     rows = model.task.pipeline.transform(df=adf).collect()
@@ -33,68 +33,24 @@ import yaml
 
 from damast.core.dataprocessing import DataProcessingPipeline
 
-__all__ = ["DESCRIPTION_FILENAME", "ONNX_FILENAME", "OnnxModel", "export_onnx"]
+__all__ = [
+    "DESCRIPTION_FILENAME",
+    "ONNX_FILENAME",
+    "OnnxModel",
+]
 
 #: The model's graph and weights
 ONNX_FILENAME: str = "model.onnx"
 
-#: What the model was trained for, see :func:`export_onnx`
+#: What the model was trained for, see :meth:`OnnxModel.export`
 DESCRIPTION_FILENAME: str = "onnx-model.yaml"
-
-#: The report of a run, see :class:`damast.ml.experiments.Experiment`
-_REPORT_FILENAME: str = "experiment-report.yaml"
-
-
-def export_onnx(run_dir: str | Path, model: str, destination: str | Path) -> Path:
-    """
-    Write one trained model of a run, with its best weights, as ONNX and its description.
-
-    The description (:data:`DESCRIPTION_FILENAME`) holds:
-
-    - ``model``, ``source_run``: the model's name in its run (``<class>-<label>``) and the run's
-    - ``learning_task``: the run's learning task without its models; its pipeline names every transformer
-      by the module that defines it, so that a run whose transformers moved still loads
-    - ``probabilistic``: whether the model forecasts a normal distribution - then its output holds the
-      means, then the log-variances - with ``log_variance_bounds``, the bounds its loss clips them to
-
-    :param run_dir: The run
-    :param model: Name of the model in the run, ``<class>-<label>``
-    :param destination: Directory to write to; created if needed, its files replaced
-    :return: The destination
-    :raise ValueError: If the run has no such model
-    """
-    from damast.ml import losses
-    from damast.ml.experiments import Experiment
-
-    run_dir, destination = Path(run_dir), Path(destination)
-    experiment = Experiment.from_file(run_dir / _REPORT_FILENAME)
-    task = experiment.learning_task
-    names = {f"{d.model.__name__}-{task.label}": d for d in task.models}
-    if model not in names:
-        raise ValueError(f"export_onnx: {run_dir} has no model '{model}' - choose from {sorted(names)}")
-
-    trained = experiment.instantiate_model(names[model], output_dir=run_dir, suffix=f"-{task.label}")
-    trained.load_best_weights()
-    # keras exports a model only once it has been called, which builds its graph
-    trained.model(np.zeros((1, task.sequence_length, len(task.features)), dtype=np.float32))
-    destination.mkdir(parents=True, exist_ok=True)
-    trained.model.export(str(destination / ONNX_FILENAME), format="onnx", verbose=False)
-
-    loss = experiment._loss(trained, task.training_parameters.loss_function)
-    probabilistic = isinstance(loss, losses.GaussianNLL)
-    description = {"model": model, "source_run": run_dir.name, "probabilistic": probabilistic,
-                   "learning_task": {**dict(task), "models": []}}
-    if probabilistic:
-        description["log_variance_bounds"] = [loss.min_log_variance, loss.max_log_variance]
-    (destination / DESCRIPTION_FILENAME).write_text(yaml.safe_dump(description, sort_keys=False))
-    return destination
 
 
 class OnnxModel:
     """
-    A model written by :func:`export_onnx`, predicting with onnxruntime.
+    A model written by :meth:`export`, predicting with onnxruntime.
 
-    :param directory: The directory :func:`export_onnx` wrote
+    :param directory: The directory :meth:`export` wrote
     :param base_dir: Directory the task's pipeline writes to; a new temporary one by default
     :raise FileNotFoundError: If the directory holds no exported model
     """
@@ -132,6 +88,61 @@ class OnnxModel:
         self._session = onnxruntime.InferenceSession(str(directory / ONNX_FILENAME),
                                                      providers=["CPUExecutionProvider"])
         self._input = self._session.get_inputs()[0].name
+
+    @classmethod
+    def export(cls, run_dir: str | Path, model: str, destination: str | Path) -> Path:
+        """
+        Write one trained model of a run, with its best weights, as ONNX and its description.
+
+        The description (:data:`DESCRIPTION_FILENAME`) holds:
+
+        - ``model``, ``source_run``: the model's name in its run (``<class>-<label>``) and the run's
+        - ``learning_task``: the run's learning task without its models; its pipeline names every transformer
+          by the module that defines it, so that a run whose transformers moved still loads
+        - ``probabilistic``: whether the model forecasts a normal distribution - then its output holds the
+          means, then the log-variances - with ``log_variance_bounds``, the bounds its loss clips them to
+
+        Needs ``damast[ml,onnx]`` and the package of the model's class, which a prediction does not.
+
+        :param run_dir: The run
+        :param model: Name of the model in the run, ``<class>-<label>``
+        :param destination: Directory to write to; created if needed, its files replaced
+        :return: The destination
+        :raise ValueError: If the run has no such model
+        """
+        # imported here, so that a prediction needs neither keras nor the models' packages
+        from damast.ml import losses
+        from damast.ml.experiments import DAMAST_EXPERIMENT_REPORT, Experiment
+
+        run_dir, destination = Path(run_dir), Path(destination)
+        experiment = Experiment.from_file(run_dir / DAMAST_EXPERIMENT_REPORT)
+        task = experiment.learning_task
+
+        names = {f"{d.model.__name__}-{task.label}": d for d in task.models}
+        if model not in names:
+            raise ValueError(f"{cls.__name__}.export: {run_dir} has no model '{model}' - choose from {sorted(names)}")
+
+        trained = experiment.instantiate_model(names[model], output_dir=run_dir, suffix=f"-{task.label}")
+        trained.load_best_weights()
+
+        # keras exports a model only once it has been called, which builds its graph
+        trained.model(np.zeros((1, task.sequence_length, len(task.features)), dtype=np.float32))
+        destination.mkdir(parents=True, exist_ok=True)
+        trained.model.export(str(destination / ONNX_FILENAME), format="onnx", verbose=False)
+
+        loss = experiment._loss(trained, task.training_parameters.loss_function)
+        probabilistic = isinstance(loss, losses.GaussianNLL)
+        description = {
+            "model": model,
+            "source_run": run_dir.name,
+            "probabilistic": probabilistic,
+            "learning_task": {**dict(task), "models": []},
+        }
+        if probabilistic:
+            description["log_variance_bounds"] = [loss.min_log_variance, loss.max_log_variance]
+
+        (destination / DESCRIPTION_FILENAME).write_text(yaml.safe_dump(description, sort_keys=False))
+        return destination
 
     def predict(self, windows: np.ndarray) -> np.ndarray:
         """

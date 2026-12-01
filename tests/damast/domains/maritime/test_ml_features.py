@@ -13,9 +13,8 @@ from damast.domains.maritime.transformers.features import (
     MOTION_FEATURES,
     NAV_STATUS_FEATURES,
     KinematicFeatures,
+    KinematicsPipeline,
     TrackCoordinates,
-    kinematic_features_pipeline,
-    kinematics_pipeline,
 )
 
 START = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
@@ -156,12 +155,12 @@ def _ais_tracks(seed: int = 7) -> pl.DataFrame:
 
 
 def test_the_composed_pipeline_gives_the_inputs_of_kinematic_features(tmp_path):
-    kinematics = kinematics_pipeline("kinematics", tmp_path).transform(df=_adf(_ais_tracks())).collect()
+    kinematics = KinematicsPipeline.kinematics("kinematics", tmp_path).transform(df=_adf(_ais_tracks())).collect()
 
     reference = DataProcessingPipeline(name="reference", base_dir=tmp_path).add(
         "kinematic", KinematicFeatures(max_gap_s=300.0), name_mappings={"group": "mmsi", "sort": "timestamp"}
     ).transform(df=_adf(kinematics)).collect()
-    composed = kinematic_features_pipeline("composed", tmp_path, max_gap_s=300.0).transform(
+    composed = KinematicsPipeline.features("composed", tmp_path, max_gap_s=300.0).transform(
         df=_adf(kinematics)).collect()
 
     assert len(composed) == len(reference) > 100

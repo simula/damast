@@ -5,7 +5,9 @@ from __future__ import annotations
 
 from damast.ml import keras
 
-__all__ = ["HeadingFrame"]
+__all__ = [
+    "HeadingFrame",
+]
 
 
 @keras.saving.register_keras_serializable(package="damast")
@@ -64,6 +66,7 @@ class HeadingFrame(keras.layers.Layer):
         direction = keras.ops.take(window[:, -1, :], self.direction_indices, axis=-1)
         if self.from_step:
             direction = direction - keras.ops.take(window[:, -2, :], self.direction_indices, axis=-1)
+
         east, north = direction[:, 0], direction[:, 1]
         length = keras.ops.sqrt(east ** 2 + north ** 2)
         known = length >= keras.ops.maximum(self.min_length, 1e-12)
@@ -76,9 +79,14 @@ class HeadingFrame(keras.layers.Layer):
         window, forecast = inputs
         sin, cos = self.heading(window)
         sin, cos = sin[:, None], cos[:, None]
+
         along, across = forecast[..., 0], forecast[..., 1]
         return keras.ops.stack([along * sin + across * cos, along * cos - across * sin], axis=-1)
 
     def get_config(self):
-        return {**super().get_config(), "direction_indices": list(self.direction_indices),
-                "from_step": self.from_step, "min_length": self.min_length}
+        return {
+            **super().get_config(),
+            "direction_indices": list(self.direction_indices),
+            "from_step": self.from_step,
+            "min_length": self.min_length,
+        }

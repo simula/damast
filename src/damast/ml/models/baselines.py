@@ -8,24 +8,19 @@ models without trainable weights, they are trained, saved and evaluated like any
 from __future__ import annotations
 
 from collections import OrderedDict
-from datetime import timedelta
 from pathlib import Path
 from tempfile import gettempdir
 
-from damast.utils.time import Duration
 from damast.ml import keras
 from damast.ml.models.base import BaseModel
+from damast.utils.time import Duration
 
-__all__ = ["ConstantPosition", "ConstantVelocity"]
-
-
-def _in_seconds(duration: str | timedelta | float) -> float:
-    """A duration string or timedelta in seconds - a number is taken as it is."""
-    if isinstance(duration, str):
-        duration = Duration.from_string(duration)
-    if isinstance(duration, timedelta):
-        return duration.total_seconds()
-    return float(duration)
+__all__ = [
+    "ConstantPosition",
+    "ConstantPositionLayer",
+    "ConstantVelocity",
+    "ConstantVelocityLayer",
+]
 
 
 @keras.saving.register_keras_serializable(package="damast")
@@ -56,6 +51,7 @@ class ConstantVelocityLayer(keras.layers.Layer):
     def call(self, inputs):
         last_step = (keras.ops.take(inputs[:, -1, :], self.position_indices, axis=-1)
                      - keras.ops.take(inputs[:, -2, :], self.position_indices, axis=-1))
+
         ratios = keras.ops.convert_to_tensor(self.step_ratios, dtype=inputs.dtype)
         return last_step[:, None, :] * ratios[None, :, None]
 
@@ -118,18 +114,22 @@ class ConstantVelocity(BaseModel):
         missing = set(position_features) - set(features)
         if missing:
             raise ValueError(f"{self.__class__.__name__}: {sorted(missing)} are not among the features")
+
         if len(position_features) != len(targets):
             raise ValueError(f"{self.__class__.__name__}: needs one position feature per target,"
                              f" got {position_features} for {targets}")
+
         if timeline_length < 2:
             raise ValueError(f"{self.__class__.__name__}: needs at least two input points, got {timeline_length}")
 
         self.timeline_length = timeline_length
         self.position_features = position_features
         self.forecast_length = forecast_length
-        input_step = _in_seconds(window) / (timeline_length - 1)
-        forecast_step = _in_seconds(forecast_horizon) / forecast_length
+
+        input_step = Duration.in_seconds(window) / (timeline_length - 1)
+        forecast_step = Duration.in_seconds(forecast_horizon) / forecast_length
         self.step_ratios = [k * forecast_step / input_step for k in range(1, forecast_length + 1)]
+
         super().__init__(features=features, targets=targets, name=name, output_dir=output_dir)
 
     def _init_model(self):

@@ -7,7 +7,9 @@ import math
 
 from damast.ml import keras
 
-__all__ = ["GaussianNLL"]
+__all__ = [
+    "GaussianNLL",
+]
 
 
 @keras.saving.register_keras_serializable(package="damast")
@@ -26,7 +28,7 @@ class GaussianNLL(keras.losses.Loss):
     so that a model is penalised both for a wrong mean and for an uncertainty that does not match its
     errors. The targets are taken as independent. A training gives it by its registered name,
     ``loss_function="damast>GaussianNLL"``; an evaluation on fixed windows then also reports
-    :func:`damast.ml.evaluation.gaussian_metrics`.
+    :meth:`damast.ml.evaluation.GaussianMetrics.compute`.
 
     :param min_log_variance: Lower bound of the log-variance, so that a near-zero variance cannot make the
         loss explode
@@ -43,9 +45,13 @@ class GaussianNLL(keras.losses.Loss):
         targets = keras.ops.shape(y_true)[-1]
         mean, log_variance = y_pred[..., :targets], y_pred[..., targets:]
         log_variance = keras.ops.clip(log_variance, self.min_log_variance, self.max_log_variance)
+
         return 0.5 * keras.ops.mean(math.log(2 * math.pi) + log_variance
                                     + (y_true - mean) ** 2 / keras.ops.exp(log_variance), axis=-1)
 
     def get_config(self):
-        return {**super().get_config(), "min_log_variance": self.min_log_variance,
-                "max_log_variance": self.max_log_variance}
+        return {
+            **super().get_config(),
+            "min_log_variance": self.min_log_variance,
+            "max_log_variance": self.max_log_variance,
+        }

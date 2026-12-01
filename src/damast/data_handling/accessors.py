@@ -14,9 +14,9 @@ import numpy as np
 import pandas as pd
 import polars as pl
 
-from damast.utils.time import Duration  # noqa: F401 - kept for its users
 from damast.core.types import DataFrame, XDataFrame
 from damast.ml import keras
+from damast.utils.time import Duration
 
 __all__ = [
     "GroupSequenceAccessor",

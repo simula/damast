@@ -9,15 +9,15 @@ from .augmenters import (
     BallTreeAugmenter,
     ChangeTypeColumn,
     Indicator,
-    OneHot,
     JoinDataFrameByColumn,
     Lag,
     MultiplyValue,
+    OneHot,
     Ratio,
     Rescale,
 )
 from .filters import DropMissingOrNan, Filter, FilterWithin, RemoveValueRows
-from .healpix_binning import Healpix, healpix_ids
+from .healpix_binning import Healpix
 from .normalizers import normalize
 
 __all__ = [
@@ -32,13 +32,12 @@ __all__ = [
     "FilterWithin",
     "Healpix",
     "Indicator",
-    "OneHot",
     "JoinDataFrameByColumn",
     "Lag",
     "MultiplyValue",
+    "OneHot",
     "Ratio",
-    "Rescale",
     "RemoveValueRows",
-    "healpix_ids",
-    "normalize"
+    "Rescale",
+    "normalize",
 ]

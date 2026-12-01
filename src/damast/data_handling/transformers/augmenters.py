@@ -490,6 +490,7 @@ class Rescale(PipelineElement):
     def __init__(self, lower: float | None = None, upper: float | None = None, divisor: float = 1.0):
         if divisor == 0:
             raise ValueError(f"{self.__class__.__name__}.__init__: the divisor must not be 0")
+
         self.lower = lower
         self.upper = upper
         self.divisor = divisor
@@ -501,6 +502,7 @@ class Rescale(PipelineElement):
         value = pl.col(self.get_name("x"))
         if self.lower is not None or self.upper is not None:
             value = value.clip(self.lower, self.upper)
+
         df.lazyframe = df.lazyframe.with_columns(
             (value / self.divisor).cast(pl.Float64).alias(self.get_name("out"))
         )
@@ -585,6 +587,7 @@ class Indicator(Filter):
         mapped_name = self.get_name("x")
         self._validate_value_type(df=df, column=mapped_name)
         satisfied = OPERATORS[self.operator](pl.col(mapped_name), self.value)
+
         df.lazyframe = df.lazyframe.with_columns(
             pl.when(pl.col(mapped_name).is_null()).then(pl.lit(self.missing))
             .otherwise(satisfied.cast(pl.Float64))
@@ -630,9 +633,11 @@ class OneHot(PipelineElement):
         values = [v for category in categories.values() for v in category]
         if len(values) != len(set(values)):
             raise ValueError(f"{self.__class__.__name__}: a value belongs to two categories in {categories}")
+
         if unmatched and self.UNMATCHED in categories:
             raise ValueError(f"{self.__class__.__name__}: a category is named '{self.UNMATCHED}',"
                              f" as the column of unmatched values")
+
         self.categories = categories
         self.unmatched = unmatched
 
@@ -662,6 +667,7 @@ class OneHot(PipelineElement):
         if self.unmatched:
             listed = [v for values in self.categories.values() for v in values]
             encoded.append(x.is_null() | ~x.is_in(listed))
+
         df.lazyframe = df.lazyframe.with_columns(
             [e.cast(pl.Float64).alias(self.get_name(pattern))
              for e, pattern in zip(encoded, self.patterns, strict=True)])
@@ -696,6 +702,7 @@ class AngleComponents(PipelineElement):
     def __init__(self, unit: str = "rad", lower: float | None = None, upper: float | None = None):
         if unit not in ("deg", "rad"):
             raise ValueError(f"{self.__class__.__name__}.__init__: unit must be 'deg' or 'rad', not '{unit}'")
+
         self.unit = unit
         self.lower = lower
         self.upper = upper
@@ -710,6 +717,7 @@ class AngleComponents(PipelineElement):
             valid = valid & (angle >= self.lower)
         if self.upper is not None:
             valid = valid & (angle < self.upper)
+
         radians = angle.radians() if self.unit == "deg" else angle
         df.lazyframe = df.lazyframe.with_columns(
             pl.when(valid).then(radians.sin()).otherwise(0.0).cast(pl.Float64).alias(self.get_name("sin")),
