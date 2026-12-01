@@ -1,0 +1,217 @@
+import datetime as dt
+from pathlib import Path
+
+import polars as pl
+import pytest
+
+from damast.core.data_input import DataInput
+from damast.domains.maritime.ais import AISDataLake, AISLakeInput, AISVesselIndex, VesselSelection
+
+MAPPING = """
+aisdk:
+  columns:
+    mmsi: MMSI
+    timestamp: '# Timestamp'
+    latitude: Latitude
+    longitude: Longitude
+barentswatch:
+  columns:
+    mmsi: mmsi
+    timestamp: msgtime
+    latitude: latitude
+    longitude: longitude
+"""
+
+
+def _write(base: Path, source: str, day: dt.date, frame: pl.DataFrame) -> Path:
+    folder = base / f"source={source}" / f"date={day.isoformat()}"
+    folder.mkdir(parents=True, exist_ok=True)
+
+    path = folder / f"{source}-{day.isoformat()}.parquet"
+    frame.write_parquet(path)
+    return path
+
+
+def _aisdk_day(day: int) -> pl.DataFrame:
+    return pl.DataFrame({
+        "MMSI": [111, 111, 222, 333],
+        "# Timestamp": [f"0{day}/06/2026 10:0{minute}:00" for minute in (0, 1, 0, 0)],
+        "Latitude": [55.0, 55.1, 40.0, 60.0],
+        "Longitude": [10.0, 10.1, -70.0, 5.0],
+    })
+
+
+@pytest.fixture
+def lake_dir(tmp_path) -> Path:
+    base = tmp_path / "lake"
+    for day in (1, 2):
+        _write(base, "aisdk", dt.date(2026, 6, day), _aisdk_day(day))
+
+    _write(base, "barentswatch", dt.date(2026, 6, 2), pl.DataFrame({
+        "mmsi": [111, 444],
+        "msgtime": ["2026-06-02T13:00:00Z"] * 2,
+        "latitude": [56.0, 70.0],
+        "longitude": [11.0, 20.0],
+    }))
+
+    (base / "source-mapping.yaml").write_text(MAPPING)
+    return base
+
+
+@pytest.fixture
+def index(lake_dir, tmp_path) -> AISVesselIndex:
+    index = AISVesselIndex(AISDataLake(lake_dir), tmp_path / "cache")
+    index.refresh()
+    return index
+
+
+def test_lake_checksums_know_source_and_day(lake_dir):
+    lake = AISDataLake(lake_dir)
+    files = [file for _, _, file in lake.matching_files()]
+
+    checksums = lake.checksums(files)
+
+    assert [(c.source, c.day) for c in checksums] == [
+        ("aisdk", dt.date(2026, 6, 1)),
+        ("aisdk", dt.date(2026, 6, 2)),
+        ("barentswatch", dt.date(2026, 6, 2)),
+    ]
+    assert checksums[0].path == "source=aisdk/date=2026-06-01/aisdk-2026-06-01.parquet"
+    assert lake.verify(checksums) == []
+
+
+def test_lake_checksums_reject_a_file_outside_the_lake(lake_dir, tmp_path):
+    outside = tmp_path / "other.parquet"
+    pl.DataFrame({"a": [1]}).write_parquet(outside)
+
+    with pytest.raises(ValueError, match="not in a day directory"):
+        AISDataLake(lake_dir).checksums([outside])
+
+
+def test_a_selection_reads_only_its_vessels(index):
+    selection = VesselSelection(sources=("aisdk",), mmsis=(111, 222))
+    data_input = AISLakeInput.from_selection(index, selection)
+
+    frame = data_input.load().collect()
+
+    assert sorted(frame["mmsi"].unique().to_list()) == [111, 222]
+    assert set(frame["source"].unique().to_list()) == {"aisdk"}
+    assert frame.height == 6
+    assert frame.select("mmsi", "timestamp").equals(frame.select("mmsi", "timestamp").sort("mmsi", "timestamp"))
+    assert len(data_input.checksums) == 2
+    # vessel 333 is left out, so each file records the vessels read from it
+    assert list(data_input.mmsis.values()) == [[111, 222], [111, 222]]
+
+
+def test_a_file_whose_vessels_are_all_selected_is_read_in_full(index):
+    data_input = AISLakeInput.from_selection(index, VesselSelection(sources=("barentswatch",)))
+
+    assert data_input.mmsis == {}
+    assert data_input.load().collect().height == 2
+
+
+def test_the_checksum_cache_is_kept_next_to_the_index(index):
+    AISLakeInput.from_selection(index)
+
+    assert (index.cache_dir / AISLakeInput.CHECKSUM_CACHE_FILENAME).is_file()
+
+
+def test_a_lake_input_round_trips_through_its_description(index):
+    data_input = AISLakeInput.from_selection(index, VesselSelection(date_from=dt.date(2026, 6, 2)))
+    description = data_input.describe()
+
+    assert description["class"] == "damast.domains.maritime.ais.lake_input.AISLakeInput"
+
+    again = DataInput.create(description)
+    assert again.describe() == description
+    assert again.load().collect().equals(data_input.load().collect())
+
+
+def test_a_changed_lake_file_or_mapping_stops_a_reload(index, lake_dir):
+    description = AISLakeInput.from_selection(index, VesselSelection(sources=("aisdk",))).describe()
+
+    _write(lake_dir, "aisdk", dt.date(2026, 6, 1), _aisdk_day(1).head(2))
+    with pytest.raises(ValueError, match="changed since they were recorded"):
+        DataInput.create(description).load()
+
+    lenient = DataInput.create({**description, "verify": False})
+    lenient.load()
+    assert lenient.mismatches[0].startswith("source=aisdk/date=2026-06-01/")
+
+    (lake_dir / "source-mapping.yaml").write_text(MAPPING + "\n# edited\n")
+    with pytest.raises(ValueError, match="mapping file"):
+        DataInput.create(description).load()
+
+
+def _moving_vessels_lake(base: Path, vessels: int = 8) -> Path:
+    """A lake of one source whose vessels each sail a straight line for 40 minutes, reporting every 30 s."""
+    start = dt.datetime(2026, 6, 1, 10, 0)
+    rows = []
+    for mmsi in range(100, 100 + vessels):
+        for k in range(80):
+            rows.append({
+                "mmsi": mmsi,
+                "timestamp": start + dt.timedelta(seconds=30 * k),
+                "latitude": 55.0 + 0.0005 * k * (mmsi % 3 + 1),
+                "longitude": 10.0 + 0.0008 * k,
+            })
+
+    _write(base, "sim", dt.date(2026, 6, 1), pl.DataFrame(rows))
+    (base / "source-mapping.yaml").write_text("\n".join([
+        "sim:",
+        "  columns:",
+        "    mmsi: mmsi",
+        "    timestamp: timestamp",
+        "    latitude: latitude",
+        "    longitude: longitude",
+    ]) + "\n")
+    return base
+
+
+def test_an_experiment_trains_on_a_lake_selection_and_reruns_from_its_report(tmp_path):
+    from damast.core.dataprocessing import DataProcessingPipeline
+    from damast.domains.maritime.transformers import TrackCoordinates
+    from damast.ml.experiments import Experiment, TemporalForecastTask, TrainingParameters
+    from damast.ml.models.base import ModelInstanceDescription
+    from damast.ml.models.baselines import ConstantVelocity
+
+    lake = AISDataLake(_moving_vessels_lake(tmp_path / "lake"))
+    index = AISVesselIndex(lake, tmp_path / "cache")
+    index.refresh()
+
+    pipeline = DataProcessingPipeline(name="tracks", base_dir=tmp_path).add(
+        "track", TrackCoordinates(),
+        name_mappings={"group": "mmsi", "sort": "timestamp", "lat": "latitude", "lon": "longitude"})
+    targets = ["track_east_km", "track_north_km"]
+    task = TemporalForecastTask(
+        label="lake", pipeline=pipeline, features=targets, targets=targets,
+        models=[ModelInstanceDescription(ConstantVelocity, {
+            "position_features": targets, "window": "10m", "forecast_horizon": "4m", "forecast_length": 2})],
+        group_column="mmsi", timestamp_column="timestamp",
+        window="10m", sequence_length=5, forecast_horizon="4m", forecast_length=2,
+        max_gap="5m", target_reference="last_input",
+        training_parameters=TrainingParameters(epochs=1, steps_per_epoch=1, validation_steps=1))
+
+    data_input = AISLakeInput.from_selection(index, VesselSelection(sources=("sim",)))
+    experiment = Experiment(learning_task=task, input_data=data_input, output_directory=tmp_path / "runs",
+                            batch_size=4, evaluation_steps=None, seed=7)
+    report = experiment.run()
+
+    rerun = Experiment.from_file(report)
+    assert isinstance(rerun.input_data, AISLakeInput)
+    assert rerun.input_data.describe() == data_input.describe()
+    assert rerun.environment["damast"]["version"]
+    assert "polars" in rerun.environment["packages"]
+
+    metrics = experiment._evaluation_report["ConstantVelocity-lake"]["metrics"]
+    # straight lines at constant speed: dead reckoning is exact - but for float32 and the curvature, within 1 m
+    assert metrics["windows"] > 0
+    assert metrics["ade"] == pytest.approx(0.0, abs=1e-3)
+
+    rerun_report = rerun.run()
+    assert Experiment.from_file(rerun_report)._evaluation_report == experiment._evaluation_report
+
+    _write(lake.base_dir, "sim", dt.date(2026, 6, 1), pl.DataFrame({
+        "mmsi": [100], "timestamp": [dt.datetime(2026, 6, 1)], "latitude": [0.0], "longitude": [0.0]}))
+    with pytest.raises(ValueError, match="changed since they were recorded"):
+        Experiment.from_file(report).run()

@@ -16,6 +16,7 @@ import numpy as np
 import polars as pl
 import yaml
 
+from damast.core.data_input import DataInput
 from damast.core.dataframe import AnnotatedDataFrame
 from damast.core.dataprocessing import DataProcessingPipeline
 from damast.core.types import DataFrame
@@ -33,6 +34,7 @@ from damast.ml.evaluation import (
 )
 from damast.ml.models.base import BaseModel, ModelInstanceDescription
 from damast.utils import set_random_seed
+from damast.utils.environment import Environment
 from damast.utils.time import Duration
 
 basicConfig()
@@ -400,7 +402,12 @@ class Experiment:
 
     learning_task: LearningTask
 
-    input_data: list[Path]
+    #: The data, see :class:`damast.core.data_input.DataInput`
+    input_data: DataInput
+
+    #: The software of the last run, see :class:`damast.utils.environment.Environment`
+    environment: dict[str, Any] | None
+
     output_directory: Path
     label: str
 
@@ -415,7 +422,7 @@ class Experiment:
 
     def __init__(self,
                  learning_task: dict[str, Any] | LearningTask,
-                 input_data: str | Path,
+                 input_data: str | Path | list[str | Path] | dict[str, Any] | DataInput,
                  output_directory: str | Path = tempfile.gettempdir(),
                  batch_size: int = 2,
                  evaluation_steps=1,
@@ -426,10 +433,14 @@ class Experiment:
                  seed: int | None = None,
                  max_evaluation_windows: int | None = None,
                  reference_model: str | None = None,
+                 environment: dict[str, Any] | None = None,
                  ):
         """
         :param learning_task:  A description of the machine-learning model setup
-        :param input_data:
+        :param input_data: The data: a file or files, an input such as
+            :class:`damast.domains.maritime.ais.AISLakeInput`, or its description from a report - see
+            :meth:`damast.core.data_input.DataInput.create`. A run records the files it read with their
+            checksums, and a run from the report checks them before it reads them.
         :param evaluation_steps: Number of batches the trained models are evaluated on; None for one
             pass over fixed, non-overlapping windows of the test groups (window tasks only, see
             :func:`evaluate_on_windows`)
@@ -447,6 +458,8 @@ class Experiment:
         :param reference_model: Class name of one of the task's models, e.g. ``"ConstantVelocity"`` - the
             evaluation on fixed windows of a forecast then gives each model's skill relative to it, see
             :meth:`damast.ml.evaluation.ForecastMetrics.skill_scores`
+        :param environment: The software of an earlier run, as its report recorded it - replaced by
+            :meth:`run`
         """
         if isinstance(learning_task, LearningTask):
             self.learning_task = learning_task
@@ -456,10 +469,8 @@ class Experiment:
             raise TypeError(f"{self.__class__.__name__}.__init__: learning_task must be either "
                              f"dict or LearningTask object, was {type(learning_task)}")
 
-        if type(input_data) is list:
-            self.input_data = input_data
-        else:
-            self.input_data = [ Path(input_data) ]
+        self.input_data = DataInput.create(input_data)
+        self.environment = environment
 
         self.output_directory = Path(output_directory)
         self.label = label
@@ -983,7 +994,7 @@ class Experiment:
     @classmethod
     def evaluate_experiment(cls,
                             run_dir: str | Path,
-                            input_data: str | Path | list[str | Path],
+                            input_data: str | Path | list[str | Path] | dict[str, Any] | DataInput,
                             dataset_label: str,
                             *,
                             groups: list[Any] | None = None,
@@ -999,7 +1010,8 @@ class Experiment:
         statistics it writes do not overwrite those of the training.
 
         :param run_dir: Directory of the run, holding ``experiment-report.yaml`` and the models
-        :param input_data: The data, in the form the run was trained on
+        :param input_data: The data, in the form the run was trained on - files, or an input, see
+            :meth:`damast.core.data_input.DataInput.create`
         :param dataset_label: Name of the data, e.g. ``"aisdk"``
         :param groups: If given, only these groups
         :param exclude_groups: Groups to leave out, e.g. those the models were trained on
@@ -1023,8 +1035,8 @@ class Experiment:
         output_dir.mkdir(parents=True, exist_ok=True)
         task.pipeline.base_dir = output_dir
 
-        inputs = [Path(p) for p in input_data] if isinstance(input_data, list) else [Path(input_data)]
-        adf = AnnotatedDataFrame.from_files(inputs)
+        data_input = DataInput.create(input_data)
+        adf = data_input.load()
         features = task.pipeline.transform(adf).execute()
 
         group = task.group_column
@@ -1045,7 +1057,8 @@ class Experiment:
         report = {
             "run": str(run_dir),
             "dataset": dataset_label,
-            "input_data": [str(p) for p in inputs],
+            "input_data": data_input.describe(),
+            "environment": Environment.describe(),
             "groups": windows[group].n_unique(),
             "excluded_groups": excluded,
             "windows": windows.height,
@@ -1078,7 +1091,8 @@ class Experiment:
 
         # Load data and validate it by loading it into the annotated dataframe
         # We remove values that are outside the Min/Max value defined in the specification
-        adf = AnnotatedDataFrame.from_files(self.input_data)
+        adf = self.input_data.load()
+        self.environment = Environment.describe()
 
         if not isinstance(self.learning_task, ForecastTask | ClassificationTask):
             raise NotImplementedError(
@@ -1090,8 +1104,9 @@ class Experiment:
 
         group_column = self.learning_task.group_column
         if group_column not in adf.column_names:
-            raise RuntimeError(f"{self.__class__.__name__}.run: no column '{group_column}' in the given dataset "
-                               f"'{self.input_data}' -- found only '{','.join(adf.column_names)}'")
+            raise RuntimeError(f"{self.__class__.__name__}.run: no column '{group_column}' in the given dataset"
+                               f" {[str(f) for f in self.input_data.files]}"
+                               f" -- found only '{','.join(adf.column_names)}'")
 
         # If a learning task is used, that requires a sequence length, then filter the data, so that
         # only relevant data (with a minimum length of the given sequence length) will be accounted
@@ -1176,7 +1191,7 @@ class Experiment:
 
     def __iter__(self):
         yield "label", self.label
-        yield "input_data", [str(x) for x in self.input_data]
+        yield "input_data", self.input_data.describe()
         yield "output_directory", str(self.output_directory)
         yield "learning_task", dict(self.learning_task)
         yield "batch_size", self._batch_size
@@ -1187,3 +1202,4 @@ class Experiment:
         yield "seed", self.seed
         yield "max_evaluation_windows", self.max_evaluation_windows
         yield "reference_model", self.reference_model
+        yield "environment", self.environment

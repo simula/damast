@@ -32,11 +32,19 @@ import pyarrow.parquet as pq
 import yaml
 from pydantic import BaseModel, Field, field_validator
 
+from damast.core.data_input import Checksums, FileChecksum
 from damast.utils.time import Time
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["CANONICAL_AIS_SCHEMA", "AISDataLake", "SourceMapping", "TimeInterval", "VesselCoverage"]
+__all__ = [
+    "CANONICAL_AIS_SCHEMA",
+    "AISDataLake",
+    "LakeFileChecksum",
+    "SourceMapping",
+    "TimeInterval",
+    "VesselCoverage",
+]
 
 CANONICAL_AIS_SCHEMA: list[str] = [
     "mmsi",
@@ -71,6 +79,13 @@ class TimeInterval(BaseModel):
 
     from_date: dt.date
     to_date: dt.date
+
+
+class LakeFileChecksum(FileChecksum):
+    """A file of a lake as it was read: its source and day, its path relative to the lake, size and SHA-256."""
+
+    source: str
+    day: dt.date
 
 
 class VesselCoverage(BaseModel):
@@ -261,6 +276,40 @@ class AISDataLake:
         under one mapping notice that it changed."""
         mapfile = self.base_dir / self.SOURCE_MAPPING_FILENAME
         return hashlib.sha1(mapfile.read_bytes()).hexdigest() if mapfile.is_file() else ""
+
+    def checksums(self, files: Iterable[Path | str], cache_file: Path | str | None = None) -> list[LakeFileChecksum]:
+        """The checksums of files of this lake - to record which data a run read.
+
+        :param files: Files of the lake, in ``source=<name>/date=<day>`` directories
+        :param cache_file: A Parquet file of the files hashed before, e.g. next to an `AISVesselIndex` - an
+            unchanged file (same size and modification time) is not hashed again
+        :return: Per file its source, day, path relative to the lake, size and SHA-256
+        :raises ValueError: if a file is not in a day directory of a source of this lake
+        """
+        files = [Path(f) for f in files]
+        located = [self._locate(file) for file in files]
+        checksums = Checksums.compute(files, base_dir=self.base_dir, cache_file=cache_file)
+
+        return [LakeFileChecksum(source=source, day=day, **checksum.model_dump())
+                for (source, day), checksum in zip(located, checksums, strict=True)]
+
+    def verify(self, checksums: Iterable[FileChecksum]) -> list[str]:
+        """The files of this lake that are no longer as recorded.
+
+        :param checksums: The recorded checksums, e.g. of :meth:`checksums`
+        :return: A message per file that is missing, or whose size or content changed - empty if all match
+        """
+        return Checksums.verify(checksums, base_dir=self.base_dir)
+
+    def _locate(self, file: Path) -> tuple[str, dt.date]:
+        """The source and day of a file of this lake, from its ``source=<name>/date=<day>`` directories."""
+        date_match = self.DATE_DIR_REGEX.match(file.parent.name)
+        source_match = self.SOURCE_DIR_REGEX.match(file.parent.parent.name)
+        in_lake = file.resolve().parent.parent.parent == self.base_dir.resolve()
+        if date_match is None or source_match is None or not in_lake:
+            raise ValueError(f"AISDataLake: {file} is not in a day directory of a source of {self.base_dir}")
+
+        return source_match.group("source"), dt.date.fromisoformat(date_match.group("date"))
 
     @staticmethod
     def file_annotations(file: Path | str) -> dict[str, str] | None:
