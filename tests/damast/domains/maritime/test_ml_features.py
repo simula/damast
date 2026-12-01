@@ -168,3 +168,18 @@ def test_the_composed_pipeline_gives_the_inputs_of_kinematic_features(tmp_path):
     for name in MOTION_FEATURES + NAV_STATUS_FEATURES:
         assert composed.schema[name] == pl.Float64, name
         np.testing.assert_array_equal(composed[name].to_numpy(), reference[name].to_numpy(), err_msg=name)
+
+
+def test_kinematics_and_features_run_as_one_pipeline(tmp_path):
+    """The features validate against the kinematics' declared outputs, without a pass in between."""
+    pipeline = KinematicsPipeline.kinematics("kinematics", tmp_path).extend(
+        KinematicsPipeline.features("features", tmp_path, max_gap_s=300.0))
+
+    in_one = pipeline.transform(df=_adf(_ais_tracks())).collect()
+
+    kinematics = KinematicsPipeline.kinematics("kinematics", tmp_path).transform(df=_adf(_ais_tracks())).collect()
+    in_two = KinematicsPipeline.features("features", tmp_path, max_gap_s=300.0).transform(
+        df=_adf(kinematics)).collect()
+
+    features = MOTION_FEATURES + NAV_STATUS_FEATURES
+    assert in_one.select(features).equals(in_two.select(features))

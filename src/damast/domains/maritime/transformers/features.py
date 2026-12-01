@@ -125,7 +125,8 @@ class DeltaDistance(PipelineElement):
                         "sort": {},
                         "x": {"unit": "deg" },
                         "y": {"unit": "deg" }})
-    @damast.core.output({"out": {"description": "distance to previous coordinate", "unit": "km"}})
+    @damast.core.output({"out": {"description": "distance to previous coordinate", "representation_type": float,
+                                 "unit": "km"}})
     def transform(self,
                   df: AnnotatedDataFrame) -> AnnotatedDataFrame:
         """
@@ -297,7 +298,8 @@ class AngularVelocity(PipelineElement):
                         "heading": { "representation_type": float, "unit": "rad" },
                         "time": { } # "representation_type": pl.Datetime }
     })
-    @damast.core.output({"angular_velocity": {"description": "angular velocity", "unit": "rad / s"}})
+    @damast.core.output({"angular_velocity": {"description": "angular velocity", "representation_type": float,
+                                              "unit": "rad / s"}})
     def transform(self,
                   df: AnnotatedDataFrame) -> AnnotatedDataFrame:
 
