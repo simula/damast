@@ -887,3 +887,33 @@ def test_an_exported_model_predicts_as_trained_without_its_class(tmp_path):
     assert set(targets) <= set(rows.columns)
     with pytest.raises(ValueError, match="has no model 'Missing-mixed'"):
         OnnxModel.export(run_dir, "Missing-mixed", tmp_path / "missing")
+
+
+def test_materialize_writes_the_task_columns_once_with_the_run_statistics(tmp_path):
+    from damast.domains.maritime.transformers import TrackCoordinates
+
+    pipeline = DataProcessingPipeline(name="tracks", base_dir=tmp_path).add(
+        "track", TrackCoordinates(), name_mappings={"group": "mmsi", "sort": "date_time_utc"})
+    adf = AnnotatedDataFrame.from_files([_temporal_dataset(tmp_path / "test.parquet")])
+    columns = ["mmsi", "date_time_utc", "track_east_km"]
+    filename = tmp_path / "run" / Experiment.FEATURES_FILENAME
+
+    transformed = pipeline.transform(adf)
+    materialized = Experiment.materialize(transformed, columns=columns, filename=filename)
+
+    assert materialized.column_names == columns
+    assert [spec.name for spec in materialized.metadata.columns] == sorted(columns)
+    # read from the file, not from the pipeline's input
+    assert str(filename) in materialized.lazyframe.explain()
+    assert not list(filename.parent.glob(".*unfinished"))
+    # the run's statistics were computed in the same pass
+    assert transformed.pending.done
+    assert pipeline.processing_stats["track"]
+
+    # the file carries the metadata of its columns
+    again = AnnotatedDataFrame.from_files([filename])
+    assert set(again.column_names) == set(columns)
+    assert again.collect().select(columns).equals(materialized.collect())
+
+    with pytest.raises(ValueError, match="has no \\['unknown'\\]"):
+        Experiment.materialize(pipeline.transform(adf), columns=["unknown"], filename=filename)

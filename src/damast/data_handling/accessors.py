@@ -873,7 +873,12 @@ class GroupWindowAccessor(_GroupAccessorBase):
         requests = pl.concat([requests, requests.with_columns(pl.col("__bucket") + 1)])
 
         value_columns = [f"__value_{i}" for i in range(len(columns))]
+        # only the windows' groups and time span: a join is not pushed into a file scan, these filters are -
+        # so a file sorted by group is read only in the row groups of the batch
+        in_batch = (pl.col(self.group_column).is_in(groups.unique().implode())
+                    & pl.col(self.timestamp_column).to_physical().is_between(lower.min(), (lower + width).max()))
         rows = (self.df
+                .filter(in_batch)
                 .select(pl.col(self.group_column),
                         pl.col(self.timestamp_column).to_physical().alias("__t"),
                         *[pl.col(c).cast(pl.Float64).alias(v) for c, v in zip(columns, value_columns)])

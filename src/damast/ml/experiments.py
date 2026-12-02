@@ -19,6 +19,7 @@ import yaml
 from damast.core.data_input import DataInput
 from damast.core.dataframe import AnnotatedDataFrame
 from damast.core.dataprocessing import DataProcessingPipeline
+from damast.core.metadata import MetaData
 from damast.core.types import DataFrame
 from damast.data_handling.accessors import (
     GroupSequenceAccessor,
@@ -169,6 +170,11 @@ class LearningTask:
 
         yield "training_parameters", self.training_parameters._asdict() # type: ignore
 
+    @property
+    def columns(self) -> list[str]:
+        """The columns of the pipeline's result the task reads: its features and targets."""
+        return list(dict.fromkeys([*self.features, *self.targets]))
+
     def __eq__(self, other) -> bool:
         if type(self) is not type(other):
             return False
@@ -223,6 +229,11 @@ class ForecastTask(LearningTask):
         yield "group_column", self.group_column
         yield "sequence_length", self.sequence_length
         yield "forecast_length", self.forecast_length
+
+    @property
+    def columns(self) -> list[str]:
+        """The columns of the pipeline's result the task reads: its group, features and targets."""
+        return list(dict.fromkeys([self.group_column, *super().columns]))
 
 
 class TemporalForecastTask(ForecastTask):
@@ -294,6 +305,11 @@ class TemporalForecastTask(ForecastTask):
         yield "max_gap", self.max_gap
         yield "step_features", self.step_features
         yield "target_reference", self.target_reference
+
+    @property
+    def columns(self) -> list[str]:
+        """The columns of the pipeline's result the task reads: its group, time, features and targets."""
+        return list(dict.fromkeys([self.group_column, self.timestamp_column, *self.features, *self.targets]))
 
 
 class ClassificationTask(LearningTask):
@@ -391,6 +407,12 @@ class ClassificationTask(LearningTask):
         yield "step_features", self.step_features
         yield "balance_classes", self.balance_classes
 
+    @property
+    def columns(self) -> list[str]:
+        """The columns of the pipeline's result the task reads: its group, time, label and features - its
+        targets are the classes, not columns."""
+        return list(dict.fromkeys([self.group_column, self.timestamp_column, self.label_column, *self.features]))
+
 
 #: Learning tasks whose sequences are windows in time rather than a number of rows
 _WINDOW_TASKS = (TemporalForecastTask, ClassificationTask)
@@ -398,6 +420,9 @@ _WINDOW_TASKS = (TemporalForecastTask, ClassificationTask)
 
 class Experiment:
     MARKER_FILE: str = ".damast_experiment"
+
+    #: The features a run trains and evaluates on, in its directory - see :meth:`materialize`
+    FEATURES_FILENAME: str = "features.parquet"
     TIMESTAMP_FORMAT: str = "%Y%m%d-%H%M%S"
 
     learning_task: LearningTask
@@ -642,23 +667,69 @@ class Experiment:
         return partitions
 
     def compute_features(self,
-                         adf: AnnotatedDataFrame) -> AnnotatedDataFrame:
+                         adf: AnnotatedDataFrame,
+                         run_dir: Path) -> AnnotatedDataFrame:
         """
         Compute features for an experiment by running the designated pipeline on input dataframe.
 
         .. note::
-            Stores the transformed data in the experiment directory.
+            Stores the pipeline and its state in the output directory, the features the task reads in the
+            run's directory - see :meth:`materialize`.
 
         :param adf: The input dataframe
+        :param run_dir: Directory of the run
+        :return: The task's columns of the result, read from the run's :attr:`FEATURES_FILENAME`
         """
-        # executed now: training reads the frame directly, which would skip the run's checks
-        adf_with_features = self.learning_task.pipeline.transform(adf).execute()
+        transformed = self.learning_task.pipeline.transform(adf)
 
         self.learning_task.pipeline.save(dir=self.output_directory)
-        self.learning_task.pipeline.save_state(
-            df=adf_with_features,
-            dir=self.output_directory)
-        return adf_with_features
+        # the plan, before it is computed: the state of a frame in memory would be a copy of all its data
+        self.learning_task.pipeline.save_state(df=transformed, dir=self.output_directory)
+
+        return self.materialize(transformed, columns=self.learning_task.columns,
+                                filename=run_dir / self.FEATURES_FILENAME)
+
+    @classmethod
+    def materialize(cls, adf: AnnotatedDataFrame, columns: list[str], filename: Path) -> AnnotatedDataFrame:
+        """
+        A pipeline's result written once, with only the given columns - in the same streaming pass as the
+        run's checks and statistics - and read from the file from then on.
+
+        Training and evaluation read the frame many times - its timestamps, then the rows of each batch's
+        windows. Left a pipeline result, each read would execute the whole pipeline again, from the input
+        files; held in memory, a large dataset would not fit. The file is sorted as the pipeline left it,
+        e.g. by group and time, so that a read of a batch's groups skips the other row groups.
+
+        :param adf: The result of :meth:`damast.core.dataprocessing.DataProcessingPipeline.transform`
+        :param columns: The columns to keep
+        :param filename: The Parquet file to write - with the metadata of the columns, as the run updated it
+        :return: The columns, scanned from the file
+        :raise ValueError: If a column is not in the result
+        """
+        missing = [c for c in columns if c not in adf.column_names]
+        if missing:
+            raise ValueError(f"{cls.__name__}.materialize: the pipeline's result has no {missing}"
+                             f" - it has {adf.column_names}")
+
+        filename = Path(filename)
+        filename.parent.mkdir(parents=True, exist_ok=True)
+        unfinished = filename.with_name(f".{filename.name}.{os.getpid()}.unfinished")
+        try:
+            selected = adf.lazyframe.select(columns)
+            if adf.pending is not None and not adf.pending.done:
+                adf.pending.run(selected.sink_parquet(unfinished, compression="zstd", compression_level=1,
+                                                      lazy=True))
+            else:
+                selected.sink_parquet(unfinished, compression="zstd", compression_level=1)
+
+            # the run's checks update the metadata - so it is taken once they ran
+            metadata = MetaData(columns=[spec for spec in adf.metadata.columns if spec.name in columns],
+                                annotations=list(adf.metadata.annotations.values()))
+            AnnotatedDataFrame(pl.scan_parquet(unfinished), metadata=metadata).export(filename)
+        finally:
+            unfinished.unlink(missing_ok=True)
+
+        return AnnotatedDataFrame(pl.scan_parquet(filename), metadata=metadata)
 
     def create_generator(self,
                          adf: AnnotatedDataFrame,
@@ -1037,7 +1108,8 @@ class Experiment:
 
         data_input = DataInput.create(input_data)
         adf = data_input.load()
-        features = task.pipeline.transform(adf).execute()
+        features = cls.materialize(task.pipeline.transform(adf), columns=task.columns,
+                                   filename=output_dir / cls.FEATURES_FILENAME)
 
         group = task.group_column
         available = features.lazyframe.select(pl.col(group).unique()).collect()[group].sort()
@@ -1120,7 +1192,9 @@ class Experiment:
             permitted_values = filtered_groups.select(group_column).unique().collect()[:,0]
             adf.lazyframe = adf.filter(pl.col(group_column).is_in(permitted_values.implode()))
 
-        features = self.compute_features(adf)
+        experiment_dir = self.create_experiment_directory(base_dir=self.output_directory,
+                                                          label=self.label)
+        features = self.compute_features(adf, run_dir=experiment_dir)
         strata = None
         if isinstance(self.learning_task, ClassificationTask):
             strata = GroupWindowAccessor(df=features, group_column=group_column,
@@ -1133,8 +1207,6 @@ class Experiment:
                                                     ratios=self._split_data_ratios,
                                                     strata=strata)
 
-        experiment_dir = self.create_experiment_directory(base_dir=self.output_directory,
-                                                          label=self.label)
         # the run keeps its own copy of the pipeline and its split, so that it can be evaluated later
         self.learning_task.pipeline.save(dir=experiment_dir)
         pl.concat([partition.with_columns(pl.lit(name).alias("partition"))
