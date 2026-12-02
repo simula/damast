@@ -14,6 +14,7 @@ from logging import Logger, getLogger
 from pathlib import Path
 from typing import Any
 
+import polars
 import pydantic
 import yaml
 from tqdm import tqdm
@@ -938,6 +939,15 @@ class DataProcessingPipeline(PipelineElement):
         step_name = self.processing_graph[step.uuid].name
         statistics = self._processing_stats.setdefault(step_name, {})
         pending = deferred.current()
+
+        # A tracker's query reads only the columns it needs, so after projection pushdown its plan no longer
+        # matches the pipeline's: polars would scan the input and redo every earlier step once per query.
+        # A cache point shares the step's output between the result and all queries of the single pass.
+        # The select on top is not a no-op for polars (2.1, 2.2): a plan whose root is a cache over a subplan
+        # reading another cache twice - a step joining its input with itself - panics when collected.
+        if pending is not None and any(tracker.READS_DATA for tracker in self._trackers):
+            adf.lazyframe = adf.lazyframe.cache().select(polars.all())
+
         for tracker in self._trackers:
             report = tracker.on_step_end(step, {DAMAST_DEFAULT_DATASOURCE: adf})
             if not isinstance(report, Deferred):

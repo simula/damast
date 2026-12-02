@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, ClassVar
 
 import polars
 
@@ -42,7 +42,13 @@ class PipelineElementTracker(ABC):
 
     A tracker that needs to compare the two ends correlates them by ``step.uuid`` and keeps its own
     state; it is never told the step's name, since the pipeline keys the merged result by that.
+
+    A tracker that queries the data sets :attr:`READS_DATA`, so that the pipeline lets its queries share
+    the computation of the steps - see :func:`damast.core.dataprocessing.DataProcessingPipeline.on_transform_end`.
     """
+
+    #: Whether the tracker queries a step's data - if so, the pipeline caches every step's output
+    READS_DATA: ClassVar[bool] = False
 
     def on_step_start(self, step: PipelineElement, dataframes: dict[str, AnnotatedDataFrame]) -> None:
         """
@@ -113,6 +119,8 @@ class RowCountTracker(PipelineElementTracker):
         that are not part of the data; all rows if not given
     """
 
+    READS_DATA: ClassVar[bool] = True
+
     def __init__(self, where: polars.Expr | None = None):
         self.where = where
         #: step uuid -> row count queries of the inputs, held only while that step runs
@@ -173,6 +181,8 @@ class KeyTracker(PipelineElementTracker):
         very high-cardinality key is not free. Like :class:`RowCountTracker`'s counts they are
         deferred to the pass that produces the result.
     """
+
+    READS_DATA: ClassVar[bool] = True
 
     def __init__(self, keys: list[str], max_removed_keys: int = 10):
         if max_removed_keys < 0:
