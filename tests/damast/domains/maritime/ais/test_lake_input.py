@@ -92,6 +92,32 @@ def test_lake_checksums_reject_a_file_outside_the_lake(lake_dir, tmp_path):
         AISDataLake(lake_dir).checksums([outside])
 
 
+def test_lake_checksums_and_selections_in_year_directories(lake_dir, tmp_path):
+    year_dir = lake_dir / "source=aisdk" / "year=2026"
+    year_dir.mkdir()
+    for day in ("2026-06-01", "2026-06-02"):
+        (lake_dir / "source=aisdk" / f"date={day}").rename(year_dir / f"date={day}")
+    lake = AISDataLake(lake_dir)
+
+    checksums = lake.checksums(file for _, _, file in lake.matching_files(sources=["aisdk"]))
+
+    assert [(c.source, c.day) for c in checksums] == [("aisdk", dt.date(2026, 6, 1)), ("aisdk", dt.date(2026, 6, 2))]
+    assert checksums[0].path == "source=aisdk/year=2026/date=2026-06-01/aisdk-2026-06-01.parquet"
+    assert lake.verify(checksums) == []
+
+    # a day in the year directory of another year is not one of the lake's
+    wrong = lake_dir / "source=aisdk" / "year=2025" / "date=2026-06-03"
+    wrong.mkdir(parents=True)
+    _aisdk_day(3).write_parquet(wrong / "aisdk-2026-06-03.parquet")
+    with pytest.raises(ValueError, match="not in a day directory"):
+        lake.checksums([wrong / "aisdk-2026-06-03.parquet"])
+
+    index = AISVesselIndex(lake, tmp_path / "cache")
+    index.refresh()
+    data_input = AISLakeInput.from_selection(index, VesselSelection(sources=("aisdk",), mmsis=(111,)))
+    assert data_input.load().collect().height == 4
+
+
 def test_a_selection_reads_only_its_vessels(index):
     selection = VesselSelection(sources=("aisdk",), mmsis=(111, 222))
     data_input = AISLakeInput.from_selection(index, selection)

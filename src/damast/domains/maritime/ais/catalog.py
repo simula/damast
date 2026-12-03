@@ -1,7 +1,11 @@
 """An AIS data lake: daily Parquet files of several sources in a hive layout,
 
     <base>/source=<name>/date=YYYY-MM-DD/*.parquet
+    <base>/source=<name>/year=YYYY/date=YYYY-MM-DD/*.parquet
     <base>/source-mapping.yaml
+
+where a source's days may be grouped in year directories - each holding the days of its year - or not, or
+both: a file's day is that of its ``date=`` directory.
 
 with each source's columns mapped to :data:`CANONICAL_AIS_SCHEMA` by the
 mapping file::
@@ -134,6 +138,7 @@ class AISDataLake:
 
     SOURCE_DIR_REGEX: re.Pattern = re.compile(r"^source=(?P<source>.+)$")
     DATE_DIR_REGEX: re.Pattern = re.compile(r"^date=(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})$")
+    YEAR_DIR_REGEX: re.Pattern = re.compile(r"^year=(?P<year>[0-9]{4})$")
 
     def __init__(self, base_dir: Path | str):
         base_dir = Path(base_dir)
@@ -255,20 +260,68 @@ class AISDataLake:
         return lake, sorted(lake.sources)
 
     def misplaced_files(self, source: str) -> list[Path]:
-        """Parquet files of a source that :meth:`matching_files` ignores: in the
-        source directory itself, or in its subdirectories other than its days."""
-        found = []
-        try:
-            entries = list(self.source_dir(source).iterdir())
-        except (FileNotFoundError, NotADirectoryError):
-            return []
+        """Parquet files of a source that :meth:`matching_files` ignores: in the source directory or a year
+        directory itself, or in their subdirectories other than days - a day of another year included."""
+        _, others = self._day_dirs(source)
 
-        for entry in entries:
-            if entry.is_file() and entry.suffix == ".parquet":
-                found.append(entry)
-            elif entry.is_dir() and not self.DATE_DIR_REGEX.match(entry.name):
-                found.extend(f for f in entry.iterdir() if f.is_file() and f.suffix == ".parquet")
+        found = []
+        for folder in others:
+            found.extend(f for f in folder.iterdir() if f.is_file() and f.suffix == ".parquet")
         return sorted(found)
+
+    def _day_dirs(self, source: str) -> tuple[list[tuple[dt.date, Path]], list[Path]]:
+        """
+        The directories of a source: its days - directly in it or in the year directory of their year - and
+        the others, which may hold files but no days.
+
+        :param source: The source
+        :return: The days (unsorted), and the other directories: the source's own, its year directories, and
+            their subdirectories that are not days
+        """
+        source_dir = self.source_dir(source)
+        if not source_dir.is_dir():
+            return [], []
+
+        days = []
+        others = [source_dir]
+        for entry in source_dir.iterdir():
+            if not entry.is_dir():
+                continue
+
+            year_match = self.YEAR_DIR_REGEX.match(entry.name)
+            if year_match is None:
+                self._add_day_dir(entry, year=None, days=days, others=others)
+                continue
+
+            others.append(entry)
+            for date_dir in entry.iterdir():
+                if date_dir.is_dir():
+                    self._add_day_dir(date_dir, year=int(year_match.group("year")), days=days, others=others)
+
+        return days, others
+
+    def _add_day_dir(self, folder: Path, year: int | None, days: list[tuple[dt.date, Path]], others: list[Path]):
+        """Add folder to days if it is a day (of year, if given), to others otherwise."""
+        day = self._day_of(folder)
+        if day is None:
+            others.append(folder)
+        elif year is not None and day.year != year:
+            logger.warning(f"AISDataLake: a day not of its year directory: {folder}")
+            others.append(folder)
+        else:
+            days.append((day, folder))
+
+    def _day_of(self, folder: Path) -> dt.date | None:
+        """The day of a ``date=<day>`` directory, None for any other directory."""
+        m = self.DATE_DIR_REGEX.match(folder.name)
+        if m is None:
+            return None
+
+        try:
+            return dt.date.fromisoformat(m.group("date"))
+        except ValueError:
+            logger.warning(f"AISDataLake: not a valid day: {folder}")
+            return None
 
     @property
     def mapping_digest(self) -> str:
@@ -280,7 +333,7 @@ class AISDataLake:
     def checksums(self, files: Iterable[Path | str], cache_file: Path | str | None = None) -> list[LakeFileChecksum]:
         """The checksums of files of this lake - to record which data a run read.
 
-        :param files: Files of the lake, in ``source=<name>/date=<day>`` directories
+        :param files: Files of the lake, in ``source=<name>/[year=<year>/]date=<day>`` directories
         :param cache_file: A Parquet file of the files hashed before, e.g. next to an `AISVesselIndex` - an
             unchanged file (same size and modification time) is not hashed again
         :return: Per file its source, day, path relative to the lake, size and SHA-256
@@ -302,14 +355,22 @@ class AISDataLake:
         return Checksums.verify(checksums, base_dir=self.base_dir)
 
     def _locate(self, file: Path) -> tuple[str, dt.date]:
-        """The source and day of a file of this lake, from its ``source=<name>/date=<day>`` directories."""
-        date_match = self.DATE_DIR_REGEX.match(file.parent.name)
-        source_match = self.SOURCE_DIR_REGEX.match(file.parent.parent.name)
-        in_lake = file.resolve().parent.parent.parent == self.base_dir.resolve()
-        if date_match is None or source_match is None or not in_lake:
+        """The source and day of a file of this lake, from its ``source=<name>/[year=<year>/]date=<day>``
+        directories."""
+        day = self._day_of(file.parent)
+
+        source_dir = file.parent.parent
+        year_match = self.YEAR_DIR_REGEX.match(source_dir.name)
+        if year_match is not None:
+            source_dir = source_dir.parent
+
+        source_match = self.SOURCE_DIR_REGEX.match(source_dir.name)
+        in_lake = source_dir.parent.resolve() == self.base_dir.resolve()
+        of_year = year_match is None or (day is not None and day.year == int(year_match.group("year")))
+        if day is None or source_match is None or not in_lake or not of_year:
             raise ValueError(f"AISDataLake: {file} is not in a day directory of a source of {self.base_dir}")
 
-        return source_match.group("source"), dt.date.fromisoformat(date_match.group("date"))
+        return source_match.group("source"), day
 
     @staticmethod
     def file_annotations(file: Path | str) -> dict[str, str] | None:
@@ -334,21 +395,11 @@ class AISDataLake:
         return {str(k): str(v) for k, v in annotations.items() if v not in (None, "")}
 
     def days(self, source: str) -> list[tuple[dt.date, Path]]:
-        """The source's day directories, sorted by day."""
-        try:
-            entries = list(self.source_dir(source).iterdir())
-        except (FileNotFoundError, NotADirectoryError):
-            return []
+        """The source's day directories - directly in it or in a year directory - sorted by day.
 
-        days = []
-        for date_dir in entries:
-            m = self.DATE_DIR_REGEX.match(date_dir.name)
-            if not m or not date_dir.is_dir():
-                continue
-            try:
-                days.append((dt.date.fromisoformat(m.group("date")), date_dir))
-            except ValueError:
-                logger.warning(f"AISDataLake: not a valid day: {date_dir}")
+        A day in both places is listed twice: once per directory.
+        """
+        days, _ = self._day_dirs(source)
         return sorted(days)
 
     def available_timeintervals(self) -> dict[str, TimeInterval]:

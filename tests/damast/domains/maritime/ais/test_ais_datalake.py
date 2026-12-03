@@ -206,6 +206,49 @@ def test_misplaced_files(lake_dir):
     assert lake.misplaced_files("unknown") == []
 
 
+def _move_into_year(lake_dir: Path, source: str, day: str, year: str | None = None) -> Path:
+    """Move a day of a source into a year directory - that of its year unless given."""
+    year_dir = lake_dir / f"source={source}" / f"year={year or day[:4]}"
+    year_dir.mkdir(exist_ok=True)
+    return (lake_dir / f"source={source}" / f"date={day}").rename(year_dir / f"date={day}")
+
+
+def test_days_may_be_in_year_directories(lake_dir):
+    flat = sorted(AISDataLake(lake_dir).matching_files())
+    _move_into_year(lake_dir, "aisdk", "2026-06-01")
+    _move_into_year(lake_dir, "aisdk", "2026-06-02")
+
+    lake = AISDataLake(lake_dir)
+
+    # in a year directory or not, a source has the same days and files
+    assert [day for day, _ in lake.days("aisdk")] == [dt.date(2026, 6, d) for d in (1, 2, 3)]
+    assert lake.time_intervals["aisdk"].from_date == dt.date(2026, 6, 1)
+    found = list(lake.matching_files(sources=["aisdk"], to_time=dt.date(2026, 6, 2)))
+    assert [(day, file.relative_to(lake_dir).as_posix()) for _, day, file in found] == [
+        (dt.date(2026, 6, 1), "source=aisdk/year=2026/date=2026-06-01/aisdk-2026-06-01.parquet"),
+        (dt.date(2026, 6, 2), "source=aisdk/year=2026/date=2026-06-02/aisdk-2026-06-02.parquet"),
+    ]
+    assert [(s, d) for s, d, _ in sorted(lake.matching_files())] == [(s, d) for s, d, _ in flat]
+    assert lake.misplaced_files("aisdk") == []
+
+    track = lake.get_track(111, sources=["aisdk"])
+    assert track.height == 6
+
+
+def test_a_day_outside_its_year_is_misplaced(lake_dir, caplog):
+    source_dir = lake_dir / "source=aisdk"
+    wrong = _move_into_year(lake_dir, "aisdk", "2026-06-01", year="2025")
+    pl.DataFrame({"MMSI": [1]}).write_parquet(source_dir / "year=2025" / "loose.parquet")
+
+    lake = AISDataLake(lake_dir)
+
+    with caplog.at_level(logging.WARNING):
+        assert [day for day, _ in lake.days("aisdk")] == [dt.date(2026, 6, 2), dt.date(2026, 6, 3)]
+    assert "not of its year directory" in caplog.text
+    assert lake.misplaced_files("aisdk") == [wrong / "aisdk-2026-06-01.parquet",
+                                             source_dir / "year=2025" / "loose.parquet"]
+
+
 def test_mapping_digest(lake_dir, tmp_path):
     lake = AISDataLake(lake_dir)
     digest = lake.mapping_digest
