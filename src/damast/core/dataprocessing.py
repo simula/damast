@@ -4,7 +4,6 @@ Module containing decorators and classes to model data processing pipelines
 from __future__ import annotations
 
 import copy
-import gc
 import importlib
 import os
 import tempfile
@@ -872,9 +871,6 @@ class DataProcessingPipeline(PipelineElement):
                 if verbose:
                     print(f"Preview step #{idx} {node} (1 row)")
                     print(f"{node.result.head(1).collect()}")
-
-                # Ensure to cleanup after each step
-                gc.collect()
             except Exception as e:
                 # Keep the full original traceback - truncating to the last frames only
                 # hides exactly where in the pipeline element (not in damast internals) the
