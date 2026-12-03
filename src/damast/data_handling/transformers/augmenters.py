@@ -239,6 +239,9 @@ class AddUndefinedValue(PipelineElement):
 
     :param fill_value: The value replacing NA
     """
+
+    LOCALITY: ClassVar[str | None] = PipelineElement.ROW_WISE
+
     _fill_value: Any
 
     def __init__(self, fill_value: Any):
@@ -272,6 +275,8 @@ class AddLocalIndex(PipelineElement):
     Also compute the reverse index, i.e. how many entries in the group are after this message
     """
 
+    LOCALITY: ClassVar[str | None] = "group"
+
     @damast.core.describe("Compute the local index for a timeseries (group)")
     @damast.core.input({"group": {"representation_type": int},
                         "sort": {}})
@@ -297,6 +302,8 @@ class AddDeltaTime(PipelineElement):
     """
     Compute the delta time between two subsequent timestamps
     """
+
+    LOCALITY: ClassVar[str | None] = "group"
 
     @damast.core.describe("Compute the delta time in s between two subsequent timestamps")
     @damast.core.input({"group": {"representation_type": int},
@@ -400,6 +407,9 @@ class MultiplyValue(PipelineElement):
 
     :param multiply_value: The value to use to multiply
     """
+
+    LOCALITY: ClassVar[str | None] = PipelineElement.ROW_WISE
+
     _mul_value: Any
 
     def __init__(self, mul_value: Any):
@@ -433,6 +443,9 @@ class ChangeTypeColumn(PipelineElement):
 
     :param new_type: The new type of the column
     """
+
+    LOCALITY: ClassVar[str | None] = PipelineElement.ROW_WISE
+
     new_type: Any
 
     def __init__(self, new_type: Any):
@@ -483,6 +496,9 @@ class Rescale(PipelineElement):
     :param divisor: The clipped value is divided by this
     :raise ValueError: If the divisor is 0
     """
+
+    LOCALITY: ClassVar[str | None] = PipelineElement.ROW_WISE
+
     lower: float | None
     upper: float | None
     divisor: float
@@ -519,6 +535,9 @@ class Lag(PipelineElement):
 
     :param periods: Number of rows to look back; a negative number looks ahead
     """
+
+    LOCALITY: ClassVar[str | None] = "group"
+
     periods: int
 
     def __init__(self, periods: int = 1):
@@ -541,6 +560,8 @@ class Ratio(PipelineElement):
 
     A division by 0 gives an infinite value (or NaN for 0 / 0), as in polars.
     """
+
+    LOCALITY: ClassVar[str | None] = PipelineElement.ROW_WISE
 
     @damast.core.describe("Ratio of two columns")
     @damast.core.input({"x": {}, "y": {}})
@@ -623,6 +644,9 @@ class OneHot(PipelineElement):
     :raise ValueError: If a value belongs to two categories, or a category is named 'unmatched' while
         ``unmatched`` is set
     """
+
+    LOCALITY: ClassVar[str | None] = PipelineElement.ROW_WISE
+
     #: Suffix of the column of a missing value or a value of no category
     UNMATCHED: ClassVar[str] = "unmatched"
 
@@ -695,6 +719,9 @@ class AngleComponents(PipelineElement):
     :param upper: Valid angles are below this, or None for no bound
     :raise ValueError: If the unit is neither ``"deg"`` nor ``"rad"``
     """
+
+    LOCALITY: ClassVar[str | None] = PipelineElement.ROW_WISE
+
     unit: str
     lower: float | None
     upper: float | None

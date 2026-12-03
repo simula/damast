@@ -1,5 +1,6 @@
 import math
 from pathlib import Path
+from typing import ClassVar
 
 import polars as pl
 import polars_h3
@@ -106,6 +107,8 @@ class DeltaDistance(PipelineElement):
         If both :code:`x_shift` and :code:`y_shift` is :code:`True`, one computes the distance between two coordinates.
     """
 
+    LOCALITY: ClassVar[str | None] = "group"
+
     _x_shift: bool
     _y_shift: bool
 
@@ -183,6 +186,8 @@ class Speed(PipelineElement):
     Given a dataframe with delta time and delta distance compute the speed
     """
 
+    LOCALITY: ClassVar[str | None] = PipelineElement.ROW_WISE
+
     @damast.core.describe("Compute the speed")
     @damast.core.input({
         "delta_distance": {"unit": "km"},
@@ -209,6 +214,8 @@ class Heading(PipelineElement):
     """
     Given a dataframe which computes the heading from known lat lon deltas
     """
+
+    LOCALITY: ClassVar[str | None] = "group"
 
     @damast.core.describe("Compute the heading between lat/lon given positions")
     @damast.core.input({"group": {"representation_type": int},
@@ -294,6 +301,8 @@ class AngularVelocity(PipelineElement):
     Given heading compute the angular velocity
     """
 
+    LOCALITY: ClassVar[str | None] = "group"
+
     def __init__(self):
         pass
 
@@ -355,6 +364,8 @@ class KinematicFeatures(PipelineElement):
     :param max_gap_s: Longest gap between two rows that counts in full, in seconds
     :param causal: Whether to shift the change of bearing so that it only depends on earlier positions
     """
+
+    LOCALITY: ClassVar[str | None] = "group"
 
     max_gap_s: float
     causal: bool
@@ -433,6 +444,8 @@ class TrackCoordinates(PipelineElement):
         trained on.
     """
 
+    LOCALITY: ClassVar[str | None] = "group"
+
     @damast.core.describe("Track of each vessel in local east/north km")
     @damast.core.input({
         "group": {},
@@ -474,6 +487,8 @@ class CappedGap(PipelineElement):
 
     :param max_gap_s: Longest gap that counts in full, in seconds
     """
+
+    LOCALITY: ClassVar[str | None] = PipelineElement.ROW_WISE
 
     max_gap_s: float
 

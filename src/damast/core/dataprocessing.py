@@ -600,6 +600,61 @@ class DataProcessingPipeline(PipelineElement):
             yaml.dump(dict(self), f)
         return filename
 
+    def stays_within(self, column: str) -> bool:
+        """
+        Whether every step combines only rows sharing a value of the column - see :meth:`steps_across`.
+
+        :param column: The column the data would be split by
+        :return: True if the pipeline gives the same result on the data split by the column, part by part
+        """
+        return not self.steps_across(column)
+
+    def steps_across(self, column: str) -> list[str]:
+        """
+        The steps that may combine rows with different values of the column - as declared by
+        :attr:`damast.core.transformations.PipelineElement.LOCALITY`, so a join of another datasource among them.
+
+        :param column: The column the data would be split by
+        :return: The names of those steps
+        """
+        return [node.name for node in self.processing_graph.nodes() if not node.transformer.stays_within(column)]
+
+    def check_partitionable(self, column: str) -> None:
+        """
+        Ensure that the pipeline can run on the data split by the column, one part after another: every step
+        stays within the column's values, and every tracker merges the statistics of the parts.
+
+        :param column: The column the data would be split by
+        :raise ValueError: If a step may combine rows across values of the column, or a tracker cannot merge
+        """
+        steps = self.steps_across(column)
+        if steps:
+            raise ValueError(f"{self.__class__.__name__} '{self.name}': the steps {steps} may combine rows with"
+                             f" different '{column}' - declare their LOCALITY if they do not")
+
+        trackers = [tracker.__class__.__name__ for tracker in self._trackers if not tracker.merges()]
+        if trackers:
+            raise ValueError(f"{self.__class__.__name__} '{self.name}': the trackers {trackers} cannot merge the"
+                             f" statistics of parts")
+
+    def merge_processing_stats(self, runs: list[dict[str, dict[str, Any]]]) -> dict[str, dict[str, Any]]:
+        """
+        Make the statistics of runs on disjoint parts of the data those of this pipeline - as if it had run
+        on all the data once - see :meth:`damast.core.tracking.PipelineElementTracker.merge`.
+
+        :param runs: :func:`processing_stats` of each run
+        :return: The merged statistics, now :func:`processing_stats`
+        """
+        merged = {}
+        for step in runs[0] if runs else []:
+            reports = [run.get(step, {}) for run in runs]
+            statistics = merged.setdefault(step, {})
+            for tracker in self._trackers:
+                statistics.update(tracker.merge(reports))
+
+        self._processing_stats = merged
+        return merged
+
     def save_stats(self, dir: str | Path | None = None) -> Path:
         """
         Save the statistics of the last :func:`transform` run - see :func:`processing_stats`.

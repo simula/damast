@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import datetime
 import importlib
+import copy
 import os
+import shutil
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from logging import INFO, Logger, basicConfig, getLogger
 from pathlib import Path
 from typing import Any, ClassVar, NamedTuple
@@ -19,7 +21,8 @@ import yaml
 from damast.core.data_input import DataInput
 from damast.core.dataframe import AnnotatedDataFrame
 from damast.core.dataprocessing import DataProcessingPipeline
-from damast.core.metadata import MetaData
+from damast.core.metadata import MetaData, ValidationMode
+from damast.core.partitions import GroupPartitions
 from damast.core.types import DataFrame
 from damast.data_handling.accessors import (
     GroupSequenceAccessor,
@@ -459,6 +462,7 @@ class Experiment:
                  max_evaluation_windows: int | None = None,
                  reference_model: str | None = None,
                  environment: dict[str, Any] | None = None,
+                 partitions: int = 1,
                  ):
         """
         :param learning_task:  A description of the machine-learning model setup
@@ -485,6 +489,10 @@ class Experiment:
             :meth:`damast.ml.evaluation.ForecastMetrics.skill_scores`
         :param environment: The software of an earlier run, as its report recorded it - replaced by
             :meth:`run`
+        :param partitions: Compute the features on the input split by the task's group into this many parts,
+            one after another - so that only one part is held at a time; the result is the same, see
+            :meth:`compute_features`
+        :raise ValueError: If partitions is less than 1
         """
         if isinstance(learning_task, LearningTask):
             self.learning_task = learning_task
@@ -519,6 +527,11 @@ class Experiment:
                              f" one of the task's models {model_classes}")
 
         self.reference_model = reference_model
+
+        if partitions < 1:
+            raise ValueError(f"{self.__class__.__name__}.__init__: partitions must be at least 1, got {partitions}")
+
+        self.partitions = partitions
 
     @classmethod
     def from_file(cls,
@@ -672,6 +685,12 @@ class Experiment:
         """
         Compute features for an experiment by running the designated pipeline on input dataframe.
 
+        With :attr:`partitions`, the pipeline runs on the input split by the task's group into parts of
+        about the same rows (:class:`damast.core.partitions.GroupPartitions`), one after another - the
+        pipeline's steps must stay within a group, see
+        :meth:`damast.core.dataprocessing.DataProcessingPipeline.check_partitionable`. Its statistics are
+        merged, and the result's metadata is computed over all parts - so the result is that of one run.
+
         .. note::
             Stores the pipeline and its state in the output directory, the features the task reads in the
             run's directory - see :meth:`materialize`.
@@ -679,15 +698,43 @@ class Experiment:
         :param adf: The input dataframe
         :param run_dir: Directory of the run
         :return: The task's columns of the result, read from the run's :attr:`FEATURES_FILENAME`
+        :raise ValueError: If the pipeline cannot run in parts
         """
-        transformed = self.learning_task.pipeline.transform(adf)
+        pipeline = self.learning_task.pipeline
+        filename = run_dir / self.FEATURES_FILENAME
 
-        self.learning_task.pipeline.save(dir=self.output_directory)
-        # the plan, before it is computed: the state of a frame in memory would be a copy of all its data
-        self.learning_task.pipeline.save_state(df=transformed, dir=self.output_directory)
+        pipeline.save(dir=self.output_directory)
+        if self.partitions == 1:
+            transformed = pipeline.transform(adf)
+            # the plan, before it is computed: the state of a frame in memory would be a copy of all its data
+            pipeline.save_state(df=transformed, dir=self.output_directory)
+            return self.materialize(transformed, columns=self.learning_task.columns, filename=filename)
 
-        return self.materialize(transformed, columns=self.learning_task.columns,
-                                filename=run_dir / self.FEATURES_FILENAME)
+        group = self.learning_task.group_column
+        pipeline.check_partitionable(group)
+
+        partitions = GroupPartitions.balanced(adf.lazyframe, column=group, count=self.partitions)
+        _log.info(f"Features in {len(partitions)} parts by '{group}': {partitions.describe()['parts']}")
+
+        runs = []
+
+        def results() -> Iterable[AnnotatedDataFrame]:
+            for index in range(len(partitions)):
+                part = AnnotatedDataFrame(adf.lazyframe.filter(partitions.expr(index)),
+                                          metadata=copy.deepcopy(adf.metadata))
+                transformed = pipeline.transform(part)
+                if index == 0:
+                    pipeline.save_state(df=transformed, dir=self.output_directory)
+
+                yield transformed
+                # written, so the run's statistics are complete
+                runs.append(copy.deepcopy(pipeline.processing_stats))
+
+        features = self.materialize_parts(results(), columns=self.learning_task.columns, filename=filename)
+
+        pipeline.merge_processing_stats(runs)
+        pipeline.save_stats()
+        return features
 
     @classmethod
     def materialize(cls, adf: AnnotatedDataFrame, columns: list[str], filename: Path) -> AnnotatedDataFrame:
@@ -706,30 +753,77 @@ class Experiment:
         :return: The columns, scanned from the file
         :raise ValueError: If a column is not in the result
         """
-        missing = [c for c in columns if c not in adf.column_names]
-        if missing:
-            raise ValueError(f"{cls.__name__}.materialize: the pipeline's result has no {missing}"
-                             f" - it has {adf.column_names}")
-
         filename = Path(filename)
-        filename.parent.mkdir(parents=True, exist_ok=True)
         unfinished = filename.with_name(f".{filename.name}.{os.getpid()}.unfinished")
         try:
-            selected = adf.lazyframe.select(columns)
-            if adf.pending is not None and not adf.pending.done:
-                adf.pending.run(selected.sink_parquet(unfinished, compression="zstd", compression_level=1,
-                                                      lazy=True))
-            else:
-                selected.sink_parquet(unfinished, compression="zstd", compression_level=1)
-
-            # the run's checks update the metadata - so it is taken once they ran
-            metadata = MetaData(columns=[spec for spec in adf.metadata.columns if spec.name in columns],
-                                annotations=list(adf.metadata.annotations.values()))
+            metadata = cls._sink(adf, columns=columns, filename=unfinished)
             AnnotatedDataFrame(pl.scan_parquet(unfinished), metadata=metadata).export(filename)
         finally:
             unfinished.unlink(missing_ok=True)
 
         return AnnotatedDataFrame(pl.scan_parquet(filename), metadata=metadata)
+
+    @classmethod
+    def _sink(cls, adf: AnnotatedDataFrame, columns: list[str], filename: Path) -> MetaData:
+        """
+        Write the columns of a pipeline's result, without metadata - in the pass of the run's checks and
+        statistics.
+
+        :return: The metadata of the columns, as the run updated it
+        :raise ValueError: If a column is not in the result
+        """
+        missing = [c for c in columns if c not in adf.column_names]
+        if missing:
+            raise ValueError(f"{cls.__name__}.materialize: the pipeline's result has no {missing}"
+                             f" - it has {adf.column_names}")
+
+        filename.parent.mkdir(parents=True, exist_ok=True)
+        selected = adf.lazyframe.select(columns)
+        if adf.pending is not None and not adf.pending.done:
+            adf.pending.run(selected.sink_parquet(filename, compression="zstd", compression_level=1, lazy=True))
+        else:
+            selected.sink_parquet(filename, compression="zstd", compression_level=1)
+
+        # the run's checks update the metadata - so it is taken once they ran
+        return MetaData(columns=[spec for spec in adf.metadata.columns if spec.name in columns],
+                        annotations=list(adf.metadata.annotations.values()))
+
+    @classmethod
+    def materialize_parts(cls,
+                          results: Iterable[AnnotatedDataFrame],
+                          columns: list[str],
+                          filename: Path) -> AnnotatedDataFrame:
+        """
+        The results of a pipeline on parts of the data written as one file, as :meth:`materialize` writes the
+        result of one run - with the metadata computed over all parts.
+
+        Each result is written as soon as it is taken - in the pass of its run's checks and statistics - so
+        only one part is computed at a time.
+
+        :param results: The pipeline's results, in the order of the file
+        :param columns: The columns to keep
+        :param filename: The Parquet file to write
+        :return: The columns, scanned from the file
+        :raise ValueError: If a column is not in a result, or there is no result
+        """
+        filename = Path(filename)
+        parts_dir = filename.with_name(f".{filename.name}.{os.getpid()}.parts")
+        try:
+            metadata = None
+            for index, adf in enumerate(results):
+                metadata = cls._sink(adf, columns=columns, filename=parts_dir / f"part-{index:05d}.parquet")
+
+            if metadata is None:
+                raise ValueError(f"{cls.__name__}.materialize_parts: there is no result to write")
+
+            # the parts' statistics are each of one part - these are of all of them, as one run computes them
+            combined = AnnotatedDataFrame(pl.scan_parquet(parts_dir / "part-*.parquet"), metadata=metadata,
+                                          validation_mode=ValidationMode.UPDATE_METADATA)
+            combined.export(filename)
+        finally:
+            shutil.rmtree(parts_dir, ignore_errors=True)
+
+        return AnnotatedDataFrame(pl.scan_parquet(filename), metadata=combined.metadata)
 
     def create_generator(self,
                          adf: AnnotatedDataFrame,
@@ -1275,3 +1369,4 @@ class Experiment:
         yield "max_evaluation_windows", self.max_evaluation_windows
         yield "reference_model", self.reference_model
         yield "environment", self.environment
+        yield "partitions", self.partitions

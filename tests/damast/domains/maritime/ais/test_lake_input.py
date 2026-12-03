@@ -3,8 +3,11 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+import yaml
 
+from damast.core.dataprocessing import DAMAST_STATS_SUFFIX
 from damast.core.data_input import DataInput
+from damast.core.dataframe import AnnotatedDataFrame
 from damast.domains.maritime.ais import AISDataLake, AISLakeInput, AISVesselIndex, VesselSelection
 
 MAPPING = """
@@ -215,3 +218,89 @@ def test_an_experiment_trains_on_a_lake_selection_and_reruns_from_its_report(tmp
         "mmsi": [100], "timestamp": [dt.datetime(2026, 6, 1)], "latitude": [0.0], "longitude": [0.0]}))
     with pytest.raises(ValueError, match="changed since they were recorded"):
         Experiment.from_file(report).run()
+
+
+def test_features_computed_in_parts_are_those_of_one_run(tmp_path):
+    from damast.domains.maritime.transformers import KinematicsPipeline, TrackCoordinates
+    from damast.ml.experiments import Experiment, TemporalForecastTask, TrainingParameters
+    from damast.ml.models.base import ModelInstanceDescription
+    from damast.ml.models.baselines import ConstantVelocity
+
+    lake = AISDataLake(_moving_vessels_lake(tmp_path / "lake", vessels=7))
+    index = AISVesselIndex(lake, tmp_path / "cache")
+    index.refresh()
+
+    def run(partitions: int) -> tuple[pl.DataFrame, dict, dict, dict]:
+        base_dir = tmp_path / f"partitions-{partitions}"
+        pipeline = KinematicsPipeline.kinematics("kinematics", base_dir).add(
+            "track", TrackCoordinates(),
+            name_mappings={"group": "mmsi", "sort": "timestamp", "lat": "latitude", "lon": "longitude"})
+        targets = ["track_east_km", "track_north_km"]
+        task = TemporalForecastTask(
+            label="lake", pipeline=pipeline, features=["speed", *targets], targets=targets,
+            models=[ModelInstanceDescription(ConstantVelocity, {
+                "position_features": targets, "window": "10m", "forecast_horizon": "4m", "forecast_length": 2})],
+            group_column="mmsi", timestamp_column="timestamp",
+            window="10m", sequence_length=5, forecast_horizon="4m", forecast_length=2,
+            max_gap="5m", target_reference="last_input",
+            training_parameters=TrainingParameters(epochs=1, steps_per_epoch=1, validation_steps=1))
+
+        experiment = Experiment(learning_task=task,
+                                input_data=AISLakeInput.from_selection(index, VesselSelection(sources=("sim",))),
+                                output_directory=base_dir, batch_size=4, evaluation_steps=None, seed=7,
+                                partitions=partitions)
+        report = Path(experiment.run())
+
+        features = AnnotatedDataFrame.from_file(report.parent / Experiment.FEATURES_FILENAME)
+        stats = yaml.safe_load((base_dir / f"kinematics{DAMAST_STATS_SUFFIX}").read_text())["steps"]
+        return features.collect(), dict(features.metadata), stats, experiment._evaluation_report
+
+    frame, metadata, stats, evaluation = run(partitions=1)
+    frame_in_parts, metadata_in_parts, stats_in_parts, evaluation_in_parts = run(partitions=3)
+
+    assert frame.height > 0
+    assert frame_in_parts.equals(frame)
+    # statistics summed over several files differ only in the last digits
+    assert metadata_in_parts == _approx(metadata)
+    for step, statistics in stats.items():
+        for name in ("input_dataframe_length", "output_dataframe_length", "rows_removed"):
+            assert stats_in_parts[step][name] == statistics[name], (step, name)
+    assert evaluation_in_parts == evaluation
+    report = next((tmp_path / "partitions-3").rglob("experiment-report.yaml"))
+    assert yaml.safe_load(report.read_text())["partitions"] == 3
+
+
+def _approx(value):
+    if isinstance(value, dict):
+        return {key: _approx(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_approx(item) for item in value]
+    if isinstance(value, float):
+        return pytest.approx(value, rel=1e-9)
+    return value
+
+
+def test_an_experiment_refuses_parts_its_pipeline_cannot_run_in(index, tmp_path):
+    from damast.core.dataprocessing import DataProcessingPipeline
+    from damast.data_handling.transformers.augmenters import Lag
+    from damast.ml.experiments import Experiment, TemporalForecastTask
+    from damast.ml.models.base import ModelInstanceDescription
+    from damast.ml.models.baselines import ConstantVelocity
+
+    # grouped by time, not by vessel
+    pipeline = DataProcessingPipeline(name="across", base_dir=tmp_path).add(
+        "previous", Lag(1), name_mappings={"group": "timestamp", "sort": "mmsi", "x": "latitude", "out": "lag"})
+    task = TemporalForecastTask(
+        label="lake", pipeline=pipeline, features=["latitude"], targets=["latitude"],
+        models=[ModelInstanceDescription(ConstantVelocity, {
+            "position_features": ["latitude"], "window": "10m", "forecast_horizon": "4m", "forecast_length": 2})],
+        group_column="mmsi", timestamp_column="timestamp",
+        window="10m", sequence_length=5, forecast_horizon="4m", forecast_length=2, max_gap="5m")
+
+    experiment = Experiment(learning_task=task, input_data=AISLakeInput.from_selection(index),
+                            output_directory=tmp_path / "runs", partitions=2)
+    with pytest.raises(ValueError, match=r"the steps \['previous'\] may combine rows with different 'mmsi'"):
+        experiment.run()
+
+    with pytest.raises(ValueError, match="partitions must be at least 1"):
+        Experiment(learning_task=task, input_data=AISLakeInput.from_selection(index), partitions=0)

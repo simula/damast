@@ -50,6 +50,8 @@ class DropColumns(PipelineElement):
         columns: Names of the columns to drop
     """
 
+    LOCALITY: ClassVar[str | None] = PipelineElement.ROW_WISE
+
     def __init__(self, columns: list[str]):
         self.columns = list(columns)
 
@@ -103,6 +105,10 @@ class DropDuplicates(PipelineElement):
 
         self.columns = list(columns)
 
+    def stays_within(self, column: str) -> bool:
+        """Rows sharing the values of the columns share each one's value - so the step stays within any of them."""
+        return column in self.columns
+
     @damast.core.describe("Keep one row per value of the columns, the first in the order of all columns")
     @damast.core.input({})
     @damast.core.output({})
@@ -127,6 +133,8 @@ class DropMissingOrNan(PipelineElement):
     """
     Drop rows that do not have a defined value or NaN for a given column.
     """
+
+    LOCALITY: ClassVar[str | None] = PipelineElement.ROW_WISE
 
     @damast.core.describe("Drop rows where this column has a missing (or nan) value")
     @damast.core.input({"x": {}})
@@ -172,6 +180,8 @@ class Filter(PipelineElement):
     :param value: The value to compare each row against, or the values to test membership in
     :raise ValueError: If the operator is unknown, or the value is None
     """
+
+    LOCALITY: ClassVar[str | None] = PipelineElement.ROW_WISE
 
     _operator: str
     _value: Any

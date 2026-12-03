@@ -1,3 +1,4 @@
+import copy
 
 import re
 
@@ -1516,3 +1517,71 @@ def test_extend_rejects_a_pipeline_with_several_datasources(tmp_path):
 
     with pytest.raises(ValueError, match="several datasources"):
         DataProcessingPipeline(name="head", base_dir=tmp_path).extend(joined)
+
+
+# --- running in parts ------------------------------------------------------------------------
+
+def test_a_pipeline_runs_in_parts_only_if_its_steps_stay_within_the_column(tmp_path):
+    from damast.data_handling.transformers.augmenters import Lag
+    from damast.data_handling.transformers.filters import Filter
+
+    pipeline = (DataProcessingPipeline(name="parts", base_dir=tmp_path)
+                .add("valid", Filter(operator=">=", value=0), name_mappings={"x": "x"})
+                .add("previous", Lag(1), name_mappings={"group": "mmsi", "sort": "x", "x": "x", "out": "x_lag"}))
+
+    pipeline.check_partitionable("mmsi")
+    assert pipeline.stays_within("mmsi")
+    assert pipeline.steps_across("x") == ["previous"]
+
+    with pytest.raises(ValueError, match=r"the steps \['previous'\] may combine rows"):
+        pipeline.check_partitionable("x")
+
+    pipeline.add("double", _Double())
+    with pytest.raises(ValueError, match=r"\['double'\]"):
+        pipeline.check_partitionable("mmsi")
+
+
+def test_a_pipeline_runs_in_parts_only_if_its_trackers_merge(tmp_path):
+    from damast.core.tracking import PipelineElementTracker
+    from damast.data_handling.transformers.filters import Filter
+
+    class Unmerged(PipelineElementTracker):
+        def on_step_end(self, step, dataframes):
+            return {}
+
+    pipeline = DataProcessingPipeline(name="parts", base_dir=tmp_path, trackers=[TimingTracker(), Unmerged()]).add(
+        "valid", Filter(operator=">=", value=0), name_mappings={"x": "mmsi"})
+
+    with pytest.raises(ValueError, match=r"the trackers \['Unmerged'\] cannot merge"):
+        pipeline.check_partitionable("mmsi")
+
+
+def test_the_statistics_of_parts_merge_into_those_of_one_run(tmp_path):
+    from damast.data_handling.transformers.filters import Filter
+
+    def pipeline() -> DataProcessingPipeline:
+        return _keep_valid_mmsi(tmp_path, trackers=[TimingTracker(), RowCountTracker(),
+                                                    KeyTracker(["mmsi"], max_removed_keys=3)]).add(
+            "below_max", Filter(operator="<", value=300000000), name_mappings={"x": "mmsi"})
+
+    mmsis = [0, 1, 2, 3, 999999, 1000000, 1000000, 227991212, 400000000]
+    whole = pipeline()
+    whole.transform(df=_keyed_adf(mmsis))
+
+    in_parts = pipeline()
+    runs = []
+    for part in ([0, 1, 999999], [2, 3, 1000000, 1000000], [227991212, 400000000]):
+        in_parts.transform(df=_keyed_adf(part))
+        runs.append(copy.deepcopy(in_parts.processing_stats))
+
+    merged = in_parts.merge_processing_stats(runs)
+
+    assert merged is in_parts.processing_stats
+    for step in ("valid_mmsi", "below_max"):
+        for name in ("input_dataframe_length", "output_dataframe_length", "rows_removed", "keys"):
+            assert merged[step][name] == whole.processing_stats[step][name], (step, name)
+
+        assert merged[step]["processing_time_in_s"] == pytest.approx(
+            sum(run[step]["processing_time_in_s"] for run in runs))
+        assert merged[step]["start_time"] == runs[0][step]["start_time"]
+        assert merged[step]["end_time"] == runs[-1][step]["end_time"]
