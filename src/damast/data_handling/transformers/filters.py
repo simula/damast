@@ -7,7 +7,7 @@ import numbers
 import warnings
 # 'operator' is a constructor argument of Filter - import the functions by name
 from operator import eq, ge, gt, le, lt, ne
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 import polars as pl
@@ -19,6 +19,7 @@ from damast.core.types import XDataFrame
 
 __all__ = [
     "DropColumns",
+    "DropDuplicates",
     "DropMissingOrNan",
     "Filter",
     "FilterWithin",
@@ -60,6 +61,66 @@ class DropColumns(PipelineElement):
     @damast.core.output({})
     def transform(self, df: AnnotatedDataFrame) -> AnnotatedDataFrame:
         return df.drop([c for c in self.columns if c in df.column_names])
+
+
+class DropDuplicates(PipelineElement):
+    """
+    Keep one row per value of the columns - the first in the order of all columns, so the same one whatever
+    the input order.
+
+    Rows sharing those values are ambiguous for every later step that sorts by them: polars' sort is not stable, so
+    their order - and anything computed from a neighbouring row - may differ from run to run. With one row
+    per value, sorting by the columns is a total order.
+
+    Example:
+
+        .. highlight:: python
+        .. code-block:: python
+
+            # one position per vessel and time
+            pipeline.add("unique_positions", DropDuplicates(["mmsi", "timestamp"]))
+
+    The columns are a parameter, so the saved pipeline records them; how many rows were dropped is in the
+    pipeline's processing stats.
+
+    :param columns: Columns identifying a row
+    :raise ValueError: If no column is given
+    """
+
+    #: Types that have no order, so they do not decide which row is kept
+    UNORDERED_TYPES: ClassVar[tuple[type[pl.DataType], ...]] = (
+        pl.Array,
+        pl.List,
+        pl.Object,
+        pl.Struct,
+    )
+
+    def __init__(self, columns: list[str]):
+        super().__init__()
+
+        if not columns:
+            raise ValueError(f"{self.__class__.__name__}.__init__: at least one column is required")
+
+        self.columns = list(columns)
+
+    @damast.core.describe("Keep one row per value of the columns, the first in the order of all columns")
+    @damast.core.input({})
+    @damast.core.output({})
+    def transform(self, df: AnnotatedDataFrame) -> AnnotatedDataFrame:
+        missing = [column for column in self.columns if column not in df.column_names]
+        if missing:
+            raise ValueError(f"{self.__class__.__name__}.transform: no column {missing} in {df.column_names}")
+
+        schema = df.lazyframe.collect_schema()
+        others = [name for name, dtype in schema.items()
+                  if name not in self.columns and not isinstance(dtype, self.UNORDERED_TYPES)]
+
+        df.lazyframe = (
+            df.lazyframe
+            .sort([*self.columns, *others], nulls_last=True)
+            .unique(subset=self.columns, keep="first", maintain_order=True)
+        )
+        return df
 
 
 class DropMissingOrNan(PipelineElement):
@@ -111,6 +172,7 @@ class Filter(PipelineElement):
     :param value: The value to compare each row against, or the values to test membership in
     :raise ValueError: If the operator is unknown, or the value is None
     """
+
     _operator: str
     _value: Any
 

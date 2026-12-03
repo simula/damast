@@ -11,6 +11,7 @@ import damast.data_handling.transformers.filters
 from damast.data_handling.transformers.filters import (
     MEMBERSHIP_OPERATORS,
     OPERATORS,
+    DropDuplicates,
     Filter,
 )
 from damast.domains.maritime.ais.data_generator import AISTestData, AISTestDataSpec
@@ -402,3 +403,50 @@ def test_filter_is_exported_from_the_transformers_package():
 def test_membership_operators_are_all_known_operators():
     """MEMBERSHIP_OPERATORS selects from OPERATORS - a typo in either would silently widen it."""
     assert set(MEMBERSHIP_OPERATORS) <= set(OPERATORS)
+
+
+def _duplicated_positions() -> pl.DataFrame:
+    """Vessel 1 reports two positions at 10:00, the second one twice; vessel 2 one position."""
+    return pl.DataFrame({
+        "mmsi": [1, 1, 1, 1, 2],
+        "timestamp": [datetime(2026, 6, 1, 10, 0)] * 3 + [datetime(2026, 6, 1, 10, 1), datetime(2026, 6, 1, 10, 0)],
+        "latitude": [60.2, 60.1, 60.2, 60.3, 70.0],
+        "track": [[1], [2], [3], [4], [5]],
+    })
+
+
+def _drop_duplicates(tmp_path: Path, frame: pl.DataFrame) -> pl.DataFrame:
+    adf = damast.core.AnnotatedDataFrame(frame, damast.core.AnnotatedDataFrame.infer_annotation(frame.lazy()))
+    pipeline = damast.core.DataProcessingPipeline(name="unique", base_dir=tmp_path).add(
+        "unique_positions", DropDuplicates(["mmsi", "timestamp"]))
+
+    result = pipeline.transform(df=adf).collect()
+    assert pipeline.processing_stats["unique_positions"]["rows_removed"] == 2
+    return result
+
+
+def test_drop_duplicates_keeps_the_first_row_in_the_order_of_all_columns(tmp_path):
+    result = _drop_duplicates(tmp_path, _duplicated_positions())
+
+    assert result.select("mmsi", "latitude").rows() == [(1, 60.1), (1, 60.3), (2, 70.0)]
+    # a list has no order - it neither decides nor gets lost
+    assert result["track"].to_list() == [[2], [4], [5]]
+
+
+def test_drop_duplicates_keeps_the_same_rows_whatever_the_input_order(tmp_path):
+    frame = _duplicated_positions()
+    expected = _drop_duplicates(tmp_path / "ordered", frame)
+
+    for seed in range(5):
+        shuffled = frame.sample(fraction=1.0, shuffle=True, seed=seed)
+        assert _drop_duplicates(tmp_path / f"shuffled-{seed}", shuffled).equals(expected)
+
+
+def test_drop_duplicates_needs_its_keys():
+    with pytest.raises(ValueError, match="at least one column"):
+        DropDuplicates([])
+
+    frame = _duplicated_positions()
+    adf = damast.core.AnnotatedDataFrame(frame, damast.core.AnnotatedDataFrame.infer_annotation(frame.lazy()))
+    with pytest.raises(ValueError, match="no column"):
+        DropDuplicates(["mmsi", "time"]).transform(adf)

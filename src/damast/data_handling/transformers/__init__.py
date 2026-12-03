@@ -16,7 +16,7 @@ from .augmenters import (
     Ratio,
     Rescale,
 )
-from .filters import DropMissingOrNan, Filter, FilterWithin, RemoveValueRows
+from .filters import DropDuplicates, DropMissingOrNan, Filter, FilterWithin, RemoveValueRows
 from .healpix_binning import Healpix
 from .normalizers import normalize
 
@@ -27,6 +27,7 @@ __all__ = [
     "AngleComponents",
     "BallTreeAugmenter",
     "ChangeTypeColumn",
+    "DropDuplicates",
     "DropMissingOrNan",
     "Filter",
     "FilterWithin",

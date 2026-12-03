@@ -16,7 +16,7 @@ from damast.data_handling.transformers.augmenters import (
     Ratio,
     Rescale,
 )
-from damast.data_handling.transformers.filters import Filter
+from damast.data_handling.transformers.filters import DropDuplicates, Filter
 from damast.domains.maritime.math.spatial import EARTH_RADIUS_IN_KM
 
 __all__ = [
@@ -105,6 +105,7 @@ class DeltaDistance(PipelineElement):
     .. note::
         If both :code:`x_shift` and :code:`y_shift` is :code:`True`, one computes the distance between two coordinates.
     """
+
     _x_shift: bool
     _y_shift: bool
 
@@ -181,6 +182,7 @@ class Speed(PipelineElement):
     """
     Given a dataframe with delta time and delta distance compute the speed
     """
+
     @damast.core.describe("Compute the speed")
     @damast.core.input({
         "delta_distance": {"unit": "km"},
@@ -207,6 +209,7 @@ class Heading(PipelineElement):
     """
     Given a dataframe which computes the heading from known lat lon deltas
     """
+
     @damast.core.describe("Compute the heading between lat/lon given positions")
     @damast.core.input({"group": {"representation_type": int},
                         "sort": {},
@@ -290,6 +293,7 @@ class AngularVelocity(PipelineElement):
     """
     Given heading compute the angular velocity
     """
+
     def __init__(self):
         pass
 
@@ -470,6 +474,7 @@ class CappedGap(PipelineElement):
 
     :param max_gap_s: Longest gap that counts in full, in seconds
     """
+
     max_gap_s: float
 
     def __init__(self, max_gap_s: float = 300.0):
@@ -519,7 +524,10 @@ class KinematicsPipeline:
         ``heading``, which AIS reports as the true heading - with its change ``delta_heading`` and
         ``angular_velocity``.
 
-        A vessel's first position has no distance and its last no bearing - both are dropped.
+        A vessel's first position has no distance and its last no bearing - both are dropped. Of several
+        positions a vessel reports for the same time, only the first in the order of all columns is kept
+        (``unique_positions``): with them, the kinematics would depend on the order of the duplicates, and
+        a time difference of zero would divide the distance.
 
         :param name: Name of the pipeline
         :param base_dir: Base directory of the pipeline
@@ -531,6 +539,7 @@ class KinematicsPipeline:
         """
         return (
             DataProcessingPipeline(name=name, base_dir=base_dir)
+            .add("unique_positions", DropDuplicates([group, time]))
             .add("delta_time", AddDeltaTime(),
                  name_mappings={"group": group, "time_column": time})
             .add("delta_distance", DeltaDistance(x_shift=True, y_shift=True),

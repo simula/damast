@@ -183,3 +183,21 @@ def test_kinematics_and_features_run_as_one_pipeline(tmp_path):
 
     features = MOTION_FEATURES + NAV_STATUS_FEATURES
     assert in_one.select(features).equals(in_two.select(features))
+
+
+def test_kinematics_do_not_depend_on_the_order_of_duplicated_positions(tmp_path):
+    """A vessel reporting two positions for the same time gives the same kinematics in any input order."""
+    tracks = _ais_tracks()
+    conflicting = tracks.filter(pl.int_range(pl.len()) % 7 == 3).with_columns(pl.col("latitude") + 0.01)
+    with_duplicates = pl.concat([tracks, conflicting, tracks.head(20)])
+
+    results = []
+    for seed in range(3):
+        shuffled = with_duplicates.sample(fraction=1.0, shuffle=True, seed=seed)
+        pipeline = KinematicsPipeline.kinematics(f"kinematics-{seed}", tmp_path)
+        results.append(pipeline.transform(df=_adf(shuffled)).collect().sort("mmsi", "timestamp"))
+
+    assert results[0].height > 100
+    assert results[0]["delta_time"].min() > 0
+    for result in results[1:]:
+        assert result.equals(results[0])
