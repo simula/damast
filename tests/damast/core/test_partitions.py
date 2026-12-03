@@ -1,7 +1,7 @@
 import polars as pl
 import pytest
 
-from damast.core.partitions import GroupPartitions
+from damast.core.partitions import GroupPartitions, PartitionCount, RowsPerPartition
 
 
 def _rows_per_group(sizes: dict[int | None, int]) -> pl.LazyFrame:
@@ -69,3 +69,39 @@ def test_the_description_lists_each_part():
 def test_at_least_one_part():
     with pytest.raises(ValueError, match="at least 1"):
         GroupPartitions.balanced(_rows_per_group({1: 1}), column="group", count=0)
+
+
+def test_rows_per_partition_decides_the_count_from_the_rows():
+    lazyframe = _rows_per_group({group: 10 for group in range(1, 11)})
+
+    partitions = GroupPartitions.balanced(lazyframe, column="group", count=RowsPerPartition(max_rows=30))
+
+    # 100 rows in parts of at most 30: 4 parts of about 25, of whole groups of 10
+    assert len(partitions) == 4
+    assert partitions.rows == [30, 20, 30, 20]
+    assert RowsPerPartition(max_rows=1000).count(lazyframe.group_by("group").len("rows").collect()) == 1
+
+
+def test_a_rule_round_trips_through_its_description():
+    rule = RowsPerPartition(max_rows=123)
+    description = rule.describe()
+
+    assert description == {"class": "damast.core.partitions.RowsPerPartition", "max_rows": 123}
+    again = PartitionCount.create(description)
+    assert isinstance(again, RowsPerPartition)
+    assert again.max_rows == 123
+
+    assert PartitionCount.create(4) == 4
+    assert PartitionCount.describe_count(4) == 4
+    assert PartitionCount.describe_count(rule) == description
+
+
+def test_a_count_or_rule_must_be_sensible():
+    with pytest.raises(ValueError, match="at least 1"):
+        PartitionCount.create(0)
+
+    with pytest.raises(ValueError, match="max_rows must be at least 1"):
+        RowsPerPartition(max_rows=0)
+
+    with pytest.raises(TypeError, match="is not a PartitionCount"):
+        PartitionCount.create({"class": "damast.core.partitions.GroupPartitions"})

@@ -8,6 +8,7 @@ import yaml
 from damast.core.dataprocessing import DAMAST_STATS_SUFFIX
 from damast.core.data_input import DataInput
 from damast.core.dataframe import AnnotatedDataFrame
+from damast.core.partitions import RowsPerPartition
 from damast.domains.maritime.ais import AISDataLake, AISLakeInput, AISVesselIndex, VesselSelection
 
 MAPPING = """
@@ -230,8 +231,8 @@ def test_features_computed_in_parts_are_those_of_one_run(tmp_path):
     index = AISVesselIndex(lake, tmp_path / "cache")
     index.refresh()
 
-    def run(partitions: int) -> tuple[pl.DataFrame, dict, dict, dict]:
-        base_dir = tmp_path / f"partitions-{partitions}"
+    def run(partitions: int | RowsPerPartition) -> tuple[pl.DataFrame, dict, dict, dict]:
+        base_dir = tmp_path / ("partitions-rows" if isinstance(partitions, RowsPerPartition) else "partitions-1")
         pipeline = KinematicsPipeline.kinematics("kinematics", base_dir).add(
             "track", TrackCoordinates(),
             name_mappings={"group": "mmsi", "sort": "timestamp", "lat": "latitude", "lon": "longitude"})
@@ -256,7 +257,9 @@ def test_features_computed_in_parts_are_those_of_one_run(tmp_path):
         return features.collect(), dict(features.metadata), stats, experiment._evaluation_report
 
     frame, metadata, stats, evaluation = run(partitions=1)
-    frame_in_parts, metadata_in_parts, stats_in_parts, evaluation_in_parts = run(partitions=3)
+    # 7 vessels of 77 rows each: at most 200 rows per part makes 3 parts
+    frame_in_parts, metadata_in_parts, stats_in_parts, evaluation_in_parts = run(
+        partitions=RowsPerPartition(max_rows=200))
 
     assert frame.height > 0
     assert frame_in_parts.equals(frame)
@@ -266,8 +269,15 @@ def test_features_computed_in_parts_are_those_of_one_run(tmp_path):
         for name in ("input_dataframe_length", "output_dataframe_length", "rows_removed"):
             assert stats_in_parts[step][name] == statistics[name], (step, name)
     assert evaluation_in_parts == evaluation
-    report = next((tmp_path / "partitions-3").rglob("experiment-report.yaml"))
-    assert yaml.safe_load(report.read_text())["partitions"] == 3
+    report = next((tmp_path / "partitions-rows").rglob("experiment-report.yaml"))
+    recorded = yaml.safe_load(report.read_text())
+    assert recorded["partitions"] == {"class": "damast.core.partitions.RowsPerPartition", "max_rows": 200}
+    assert recorded["partitioned"]["column"] == "mmsi"
+    assert len(recorded["partitioned"]["parts"]) == 3
+
+    rerun = Experiment.from_file(report)
+    assert isinstance(rerun.partitions, RowsPerPartition)
+    assert rerun.partitions.max_rows == 200
 
 
 def _approx(value):
@@ -302,5 +312,5 @@ def test_an_experiment_refuses_parts_its_pipeline_cannot_run_in(index, tmp_path)
     with pytest.raises(ValueError, match=r"the steps \['previous'\] may combine rows with different 'mmsi'"):
         experiment.run()
 
-    with pytest.raises(ValueError, match="partitions must be at least 1"):
+    with pytest.raises(ValueError, match="a number of parts must be at least 1"):
         Experiment(learning_task=task, input_data=AISLakeInput.from_selection(index), partitions=0)

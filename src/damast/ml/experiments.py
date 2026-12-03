@@ -22,7 +22,7 @@ from damast.core.data_input import DataInput
 from damast.core.dataframe import AnnotatedDataFrame
 from damast.core.dataprocessing import DataProcessingPipeline
 from damast.core.metadata import MetaData, ValidationMode
-from damast.core.partitions import GroupPartitions
+from damast.core.partitions import GroupPartitions, PartitionCount
 from damast.core.types import DataFrame
 from damast.data_handling.accessors import (
     GroupSequenceAccessor,
@@ -462,7 +462,8 @@ class Experiment:
                  max_evaluation_windows: int | None = None,
                  reference_model: str | None = None,
                  environment: dict[str, Any] | None = None,
-                 partitions: int = 1,
+                 partitions: int | PartitionCount | dict[str, Any] = 1,
+                 partitioned: dict[str, Any] | None = None,
                  ):
         """
         :param learning_task:  A description of the machine-learning model setup
@@ -491,8 +492,10 @@ class Experiment:
             :meth:`run`
         :param partitions: Compute the features on the input split by the task's group into this many parts,
             one after another - so that only one part is held at a time; the result is the same, see
-            :meth:`compute_features`
-        :raise ValueError: If partitions is less than 1
+            :meth:`compute_features`. Instead of a number, a rule deciding it from the input's rows, e.g.
+            :class:`damast.core.partitions.RowsPerPartition` - or its description from a report
+        :param partitioned: The parts of an earlier run, as its report recorded them - replaced by :meth:`run`
+        :raise ValueError: If partitions is a number less than 1
         """
         if isinstance(learning_task, LearningTask):
             self.learning_task = learning_task
@@ -528,10 +531,8 @@ class Experiment:
 
         self.reference_model = reference_model
 
-        if partitions < 1:
-            raise ValueError(f"{self.__class__.__name__}.__init__: partitions must be at least 1, got {partitions}")
-
-        self.partitions = partitions
+        self.partitions = PartitionCount.create(partitions)
+        self.partitioned = partitioned
 
     @classmethod
     def from_file(cls,
@@ -689,7 +690,8 @@ class Experiment:
         about the same rows (:class:`damast.core.partitions.GroupPartitions`), one after another - the
         pipeline's steps must stay within a group, see
         :meth:`damast.core.dataprocessing.DataProcessingPipeline.check_partitionable`. Its statistics are
-        merged, and the result's metadata is computed over all parts - so the result is that of one run.
+        merged, and the result's metadata is computed over all parts - so the result is that of one run. The
+        parts are recorded in :attr:`partitioned`.
 
         .. note::
             Stores the pipeline and its state in the output directory, the features the task reads in the
@@ -704,6 +706,7 @@ class Experiment:
         filename = run_dir / self.FEATURES_FILENAME
 
         pipeline.save(dir=self.output_directory)
+        self.partitioned = None
         if self.partitions == 1:
             transformed = pipeline.transform(adf)
             # the plan, before it is computed: the state of a frame in memory would be a copy of all its data
@@ -714,7 +717,8 @@ class Experiment:
         pipeline.check_partitionable(group)
 
         partitions = GroupPartitions.balanced(adf.lazyframe, column=group, count=self.partitions)
-        _log.info(f"Features in {len(partitions)} parts by '{group}': {partitions.describe()['parts']}")
+        self.partitioned = partitions.describe()
+        _log.info(f"Features in {len(partitions)} parts by '{group}': {self.partitioned['parts']}")
 
         runs = []
 
@@ -1369,4 +1373,5 @@ class Experiment:
         yield "max_evaluation_windows", self.max_evaluation_windows
         yield "reference_model", self.reference_model
         yield "environment", self.environment
-        yield "partitions", self.partitions
+        yield "partitions", PartitionCount.describe_count(self.partitions)
+        yield "partitioned", self.partitioned
