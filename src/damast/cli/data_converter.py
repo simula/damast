@@ -84,6 +84,14 @@ class DataConvertParser(BaseParser):
                             default=None,
                             type=int
         )
+        parser.add_argument("--sort-by",
+                            nargs="+",
+                            default=None,
+                            metavar="COLUMN",
+                            help="Sort the rows by these columns, in this order (nulls last, ties in input order)"
+                                 " before they are written - e.g. 'mmsi timestamp', so that a reader filtering on"
+                                 " them skips the row groups it does not need. Sorting holds all rows of an output"
+                                 " in memory, also for a partitioned --save-as")
         parser.add_argument("--validation-mode",
                             default="update_data",
                             choices=[x.value.lower() for x in ValidationMode],
@@ -113,6 +121,26 @@ class DataConvertParser(BaseParser):
         if validation_mode == ValidationMode.UPDATE_DATA:
             # ensure that metadata like stats are regenerated
             adf.validate_metadata(ValidationMode.UPDATE_METADATA)
+
+    @classmethod
+    def sort(cls, adf: AnnotatedDataFrame, columns: list[str] | None) -> AnnotatedDataFrame:
+        """
+        The data sorted by columns - last step before the export, so that nothing reorders it again.
+
+        :param adf: The data
+        :param columns: The columns to sort by, in this order; None to leave the order
+        :return: The data, sorted (nulls last, ties in input order)
+        :raise ValueError: If a column is not in the data
+        """
+        if not columns:
+            return adf
+
+        missing = [column for column in columns if column not in adf.column_names]
+        if missing:
+            raise ValueError(f"--sort-by: no column {missing} - the data has {adf.column_names}")
+
+        adf.lazyframe = adf.lazyframe.sort(columns, nulls_last=True, maintain_order=True)
+        return adf
 
     def prepare_export(self, adf: AnnotatedDataFrame, args, save_as: SaveAs) -> AnnotatedDataFrame:
         """
@@ -157,6 +185,7 @@ class DataConvertParser(BaseParser):
 
                 self.validate(adf, args)
                 adf = self.prepare_export(adf, args, save_as)
+                adf = self.sort(adf, args.sort_by)
 
                 written = save_as.export(adf,
                                          compression=args.compression_type,
@@ -188,6 +217,7 @@ class DataConvertParser(BaseParser):
                     output_file = stem_output_file(file, directory=output_dir, suffix=args.output_type)
 
                     self.validate(adf, args)
+                    adf = self.sort(adf, args.sort_by)
 
                     adf.export(filename=output_file,
                                compression=args.compression_type,
