@@ -28,7 +28,6 @@ import datetime as dt
 from collections.abc import Iterable
 
 import polars as pl
-from tqdm import tqdm 
 
 from damast.core.data_input import DataInput, FileInput
 from damast.core.dataframe import AnnotatedDataFrame
@@ -177,14 +176,11 @@ class AISLakeInput(DataInput):
                            files: list[Path],
                            checksums: list[LakeFileChecksum]) -> dict[str, dict[str, str]]:
         """Per source the dataset annotations of its first file, e.g. provider and licence."""
-        annotations = {}
-        for source in tqdm(sorted({c.source for c in checksums})):
-            first_file = {}
-            for file, checksum in zip(files, checksums, strict=True):
-                first_file.setdefault(checksum.source, file)
-            annotations = {source: lake.file_annotations(file) or {} for source, file in sorted(first_file.items())}
+        first_file = {}
+        for file, checksum in zip(files, checksums, strict=True):
+            first_file.setdefault(checksum.source, file)
 
-        return annotations
+        return {source: lake.file_annotations(file) or {} for source, file in sorted(first_file.items())}
 
     @classmethod
     def from_selection(cls,

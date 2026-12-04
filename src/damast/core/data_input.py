@@ -23,10 +23,10 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, ClassVar
-from tqdm import tqdm
 
 import polars as pl
 from pydantic import BaseModel
+from tqdm import tqdm
 
 from damast.core.dataframe import AnnotatedDataFrame
 
@@ -110,14 +110,6 @@ class Checksums:
                 stat = file.stat()
 
                 sha256 = cls._cached_sha256(file, stat, cache, new_rows)
-
-                key = str(file.resolve())
-                cached = cache.get(key)
-                if cached is not None and cached[:2] == (stat.st_size, stat.st_mtime_ns):
-                    sha256 = cached[2]
-                else:
-                    sha256 = cls.sha256(file)
-                    new_rows.append((key, stat.st_size, stat.st_mtime_ns, sha256))
 
                 path = file if base_dir is None else file.resolve().relative_to(Path(base_dir).resolve())
                 checksums.append(FileChecksum(path=str(path), size=stat.st_size, sha256=sha256))
