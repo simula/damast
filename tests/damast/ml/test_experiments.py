@@ -839,7 +839,22 @@ def test_the_evaluated_variance_is_bounded_as_the_loss_bounds_it(tmp_path):
 
 # --- a model as ONNX
 
+def _onnx_exporter():
+    """Skip unless keras can export to ONNX with the current backend: torch through onnxscript, the others
+    through tf2onnx - and onnxruntime is there to predict."""
+    import keras
+
+    pytest.importorskip("onnxruntime")
+    if keras.backend.backend() == "torch":
+        pytest.importorskip("onnx")
+        pytest.importorskip("onnxscript")
+    else:
+        pytest.importorskip("tf2onnx")
+
+
 def test_an_exported_model_predicts_as_trained_without_its_class(tmp_path):
+    _onnx_exporter()
+
     import numpy as np
     import yaml
 

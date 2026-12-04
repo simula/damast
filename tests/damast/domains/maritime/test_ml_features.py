@@ -17,7 +17,7 @@ from damast.domains.maritime.transformers.features import (
     TrackCoordinates,
 )
 
-START = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
+START = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
 KM_PER_DEGREE = math.pi / 180 * EARTH_RADIUS_IN_KM
 
 
