@@ -20,6 +20,7 @@ Example::
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -27,12 +28,15 @@ import datetime as dt
 from collections.abc import Iterable
 
 import polars as pl
+from tqdm import tqdm 
 
 from damast.core.data_input import DataInput, FileInput
 from damast.core.dataframe import AnnotatedDataFrame
 from damast.core.metadata import DataSpecification, MetaData
 from damast.domains.maritime.ais.catalog import SORT_COLUMNS, AISDataLake, LakeFileChecksum
 from damast.domains.maritime.ais.vessel_index import AISVesselIndex, VesselSelection
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "AISLakeInput",
@@ -135,6 +139,8 @@ class AISLakeInput(DataInput):
         :return: The input
         :raise ValueError: If no file is in the sources and days
         """
+
+        logger.info(f"AISLakeInput.from_lake: {lake=} {sources=} {date_from=} {date_to=}")
         selection = VesselSelection(sources=None if sources is None else tuple(sorted(sources)),
                                     mmsis=None if mmsis is None else tuple(sorted(mmsis)),
                                     date_from=date_from,
@@ -145,14 +151,18 @@ class AISLakeInput(DataInput):
             raise ValueError(f"{cls.__name__}.from_lake: no file of {list(selection.sources or lake.sources)}"
                              f" from {date_from} to {date_to} in {lake.base_dir}")
 
+        logger.info(f"AISLakeInput.from_lake: {len(files)} matching files")
+
         checksums = lake.checksums(files, cache_file=cache_file)
+        source_annotations = cls.source_annotations(lake, files, checksums)
+
         return cls(lake=lake.base_dir,
                    selection=selection,
                    files=checksums,
                    columns=columns,
                    where=where,
                    mapping_digest=lake.mapping_digest,
-                   annotations=cls.source_annotations(lake, files, checksums),
+                   annotations=source_annotations,
                    verify=verify)
 
     @classmethod
@@ -162,9 +172,11 @@ class AISLakeInput(DataInput):
                            checksums: list[LakeFileChecksum]) -> dict[str, dict[str, str]]:
         """Per source the dataset annotations of its first file, e.g. provider and licence."""
         annotations = {}
-        for source in sorted({c.source for c in checksums}):
-            first = next(file for file, c in zip(files, checksums, strict=True) if c.source == source)
-            annotations[source] = lake.file_annotations(first) or {}
+        for source in tqdm(sorted({c.source for c in checksums})):
+            first_file = {}
+            for file, checksum in zip(files, checksums, strict=True):
+                first_file.setdefault(checksum.source, file)
+            annotations = {source: lake.file_annotations(file) or {} for source, file in sorted(first_file.items())}
 
         return annotations
 

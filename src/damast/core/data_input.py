@@ -21,6 +21,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, ClassVar
+from tqdm import tqdm
 
 import polars as pl
 from pydantic import BaseModel
@@ -97,20 +98,24 @@ class Checksums:
 
         checksums = []
         new_rows = []
-        for file in files:
-            file = Path(file)
-            stat = file.stat()
+        with tqdm(total=len(files), disable=logger.getEffectiveLevel() > logging.INFO) as pbar:
+            for file in files:
+                pbar.set_description(f"Compute checksum: {file}")
+                pbar.update(1)
 
-            key = str(file.resolve())
-            cached = cache.get(key)
-            if cached is not None and cached[:2] == (stat.st_size, stat.st_mtime_ns):
-                sha256 = cached[2]
-            else:
-                sha256 = cls.sha256(file)
-                new_rows.append((key, stat.st_size, stat.st_mtime_ns, sha256))
+                file = Path(file)
+                stat = file.stat()
 
-            path = file if base_dir is None else file.resolve().relative_to(Path(base_dir).resolve())
-            checksums.append(FileChecksum(path=str(path), size=stat.st_size, sha256=sha256))
+                key = str(file.resolve())
+                cached = cache.get(key)
+                if cached is not None and cached[:2] == (stat.st_size, stat.st_mtime_ns):
+                    sha256 = cached[2]
+                else:
+                    sha256 = cls.sha256(file)
+                    new_rows.append((key, stat.st_size, stat.st_mtime_ns, sha256))
+
+                path = file if base_dir is None else file.resolve().relative_to(Path(base_dir).resolve())
+                checksums.append(FileChecksum(path=str(path), size=stat.st_size, sha256=sha256))
 
         if cache_file is not None and new_rows:
             cls._write_cache(cache_file, cache, new_rows)
@@ -127,19 +132,23 @@ class Checksums:
         :return: A message per file that is missing, or whose size or content changed - empty if all match
         """
         mismatches = []
-        for checksum in checksums:
-            file = Path(checksum.path) if base_dir is None else Path(base_dir) / checksum.path
-            if not file.is_file():
-                mismatches.append(f"{checksum.path}: missing")
-                continue
+        with tqdm(total=len(checksums), disable=logger.getEffectiveLevel() > logging.INFO) as pbar:
+            for checksum in checksums:
+                file = Path(checksum.path) if base_dir is None else Path(base_dir) / checksum.path
+                pbar.set_description(f"Verifying checksum: {file}")
+                pbar.update(1)
 
-            size = file.stat().st_size
-            if size != checksum.size:
-                mismatches.append(f"{checksum.path}: size {size} instead of {checksum.size}")
-                continue
+                if not file.is_file():
+                    mismatches.append(f"{checksum.path}: missing")
+                    continue
 
-            if cls.sha256(file) != checksum.sha256:
-                mismatches.append(f"{checksum.path}: content changed")
+                size = file.stat().st_size
+                if size != checksum.size:
+                    mismatches.append(f"{checksum.path}: size {size} instead of {checksum.size}")
+                    continue
+
+                if cls.sha256(file) != checksum.sha256:
+                    mismatches.append(f"{checksum.path}: content changed")
 
         return mismatches
 
