@@ -340,3 +340,161 @@ def test_an_experiment_refuses_parts_its_pipeline_cannot_run_in(index, tmp_path)
 
     with pytest.raises(ValueError, match="a number of parts must be at least 1"):
         Experiment(learning_task=task, input_data=AISLakeInput.from_selection(index), partitions=0)
+
+
+@pytest.fixture
+def committed_damast(monkeypatch):
+    """damast as if run from a checkout without uncommitted changes - so that features are stored and reused."""
+    from damast.utils.environment import Environment
+
+    monkeypatch.setattr(Environment, "git_state", classmethod(lambda cls, directory: {"commit": "c0ffee",
+                                                                                      "dirty": False}))
+
+
+def _stage_experiment(tmp_path: Path, index: AISVesselIndex, features: tuple[str, ...] = ("speed",), **kwargs):
+    from damast.domains.maritime.transformers import KinematicsPipeline, TrackCoordinates
+    from damast.ml.experiments import Experiment, TemporalForecastTask, TrainingParameters
+    from damast.ml.models.base import ModelInstanceDescription
+    from damast.ml.models.baselines import ConstantVelocity
+
+    base_dir = tmp_path / "runs"
+    pipeline = KinematicsPipeline.kinematics("kinematics", base_dir).add(
+        "track", TrackCoordinates(),
+        name_mappings={"group": "mmsi", "sort": "timestamp", "lat": "latitude", "lon": "longitude"})
+    targets = ["track_east_km", "track_north_km"]
+    task = TemporalForecastTask(
+        label="lake", pipeline=pipeline, features=[*features, *targets], targets=targets,
+        models=[ModelInstanceDescription(ConstantVelocity, {
+            "position_features": targets, "window": "10m", "forecast_horizon": "4m", "forecast_length": 2})],
+        group_column="mmsi", timestamp_column="timestamp",
+        window="10m", sequence_length=5, forecast_horizon="4m", forecast_length=2,
+        max_gap="5m", target_reference="last_input",
+        training_parameters=TrainingParameters(epochs=1, steps_per_epoch=1, validation_steps=1))
+
+    return Experiment(learning_task=task,
+                      input_data=AISLakeInput.from_selection(index, VesselSelection(sources=("sim",))),
+                      output_directory=base_dir, batch_size=4, evaluation_steps=None, seed=7, **kwargs)
+
+
+@pytest.fixture
+def sim_index(tmp_path) -> AISVesselIndex:
+    index = AISVesselIndex(AISDataLake(_moving_vessels_lake(tmp_path / "lake", vessels=7)), tmp_path / "cache")
+    index.refresh()
+    return index
+
+
+def _features_of(report) -> pl.DataFrame:
+    from damast.ml.experiments import Experiment
+
+    return pl.read_parquet(Path(report).parent / Experiment.FEATURES_FILENAME)
+
+
+def test_a_rerun_reuses_the_features_of_a_run(tmp_path, sim_index, committed_damast, monkeypatch):
+    from damast.ml.experiments import Experiment
+
+    first = _stage_experiment(tmp_path, sim_index)
+    report = first.run()
+    recorded = first.protocol
+
+    assert [record.stage for record in recorded.records] == ["input", "features", "split"]
+    assert not recorded.get("features").reused
+    assert (tmp_path / "runs" / Experiment.STAGES_DIRNAME / "features" / recorded.get("features").key).is_dir()
+
+    def no_computation(*args, **kwargs):
+        raise AssertionError("the features were computed again")
+
+    monkeypatch.setattr(Experiment, "compute_features", no_computation)
+    second = _stage_experiment(tmp_path, sim_index)
+    second_report = second.run()
+
+    assert second.protocol.get("features").reused
+    assert second.protocol.get("features").digest == recorded.get("features").digest
+    assert second.protocol.get("split").digest == recorded.get("split").digest
+    assert _features_of(second_report).equals(_features_of(report))
+    assert second._evaluation_report == first._evaluation_report
+    # the reused run's report records the stage as reused
+    assert Experiment.from_file(second_report).protocol.get("features").reused
+
+
+def test_what_determines_the_features_changes_their_key(tmp_path, sim_index, committed_damast, monkeypatch):
+    from damast.core.dataprocessing import DataProcessingPipeline
+
+    first = _stage_experiment(tmp_path, sim_index)
+    first.run()
+    key = first.protocol.get("features").key
+
+    def key_of(experiment) -> str:
+        experiment.run()
+        return experiment.protocol.get("features").key
+
+    # the parts do not change the features
+    assert key_of(_stage_experiment(tmp_path, sim_index, partitions=RowsPerPartition(max_rows=200))) == key
+
+    other_columns = _stage_experiment(tmp_path, sim_index, features=())
+    assert key_of(other_columns) != key
+    assert not other_columns.protocol.get("features").reused
+
+    original = DataProcessingPipeline.source_digest.__func__
+    monkeypatch.setattr(DataProcessingPipeline, "source_digest",
+                        classmethod(lambda cls, klass: "changed" if klass.__name__ == "TrackCoordinates"
+                                    else original(cls, klass)))
+    changed_code = _stage_experiment(tmp_path, sim_index)
+    assert key_of(changed_code) != key
+    changed = [part for part, value in changed_code.protocol.get("features").determined_by.items()
+               if value != first.protocol.get("features").determined_by.get(part)]
+    assert len(changed) == 1
+    assert changed[0].endswith(".track")
+    monkeypatch.undo()
+
+
+def test_changed_input_files_change_the_key(tmp_path, sim_index, committed_damast):
+    first = _stage_experiment(tmp_path, sim_index)
+    first.run()
+
+    file = next((tmp_path / "lake").rglob("*.parquet"))
+    pl.read_parquet(file).with_columns(pl.col("latitude") + 0.001).write_parquet(file)
+    sim_index.refresh()
+    second = _stage_experiment(tmp_path, sim_index)
+    second.run()
+
+    assert second.protocol.get("input").key != first.protocol.get("input").key
+    assert second.protocol.get("features").key != first.protocol.get("features").key
+    assert not second.protocol.get("features").reused
+
+
+def test_features_of_uncommitted_code_are_not_stored(tmp_path, sim_index, monkeypatch):
+    from damast.ml.experiments import Experiment
+    from damast.utils.environment import Environment
+
+    monkeypatch.setattr(Environment, "git_state", classmethod(lambda cls, directory: {"commit": "c0ffee",
+                                                                                      "dirty": True}))
+    experiment = _stage_experiment(tmp_path, sim_index)
+    experiment.run()
+
+    assert not experiment.protocol.get("features").reusable
+    assert not (tmp_path / "runs" / Experiment.STAGES_DIRNAME).exists()
+
+
+def test_a_run_is_verified_by_a_full_rerun(tmp_path, sim_index, committed_damast):
+    from damast.ml.experiments import Experiment
+    from damast.ml.protocol import Protocol
+
+    report = Path(_stage_experiment(tmp_path, sim_index).run())
+
+    comparisons = Experiment.verify(report, output_directory=tmp_path / "verify")
+
+    assert [(c.stage, c.status) for c in comparisons] == [
+        ("input", Protocol.SAME),
+        ("features", Protocol.SAME),
+        ("split", Protocol.SAME),
+    ]
+    # the rerun reused nothing
+    rerun_report = next((tmp_path / "verify").rglob("experiment-report.yaml"))
+    assert not Experiment.from_file(rerun_report).protocol.get("features").reused
+    assert not (tmp_path / "verify" / Experiment.STAGES_DIRNAME).exists()
+
+    recorded = yaml.safe_load(report.read_text())
+    recorded["protocol"][1]["digest"]["hash"] = "0" * 32
+    report.write_text(yaml.dump(recorded))
+    statuses = {c.stage: c.status for c in Experiment.verify(report, output_directory=tmp_path / "verify")}
+    assert statuses == {"input": Protocol.SAME, "features": Protocol.DIFFERS, "split": Protocol.SAME}

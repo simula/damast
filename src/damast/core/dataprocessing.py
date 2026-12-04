@@ -4,7 +4,9 @@ Module containing decorators and classes to model data processing pipelines
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib
+import inspect
 import os
 import tempfile
 import traceback as tc
@@ -600,6 +602,50 @@ class DataProcessingPipeline(PipelineElement):
             yaml.dump(dict(self), f)
         return filename
 
+    def fingerprint(self) -> dict[str, Any]:
+        """
+        What determines this pipeline's result - for a key of it, e.g. in an experiment's protocol.
+
+        Unlike its description (``dict(pipeline)``), it holds no random node ids and no directories: steps are
+        numbered in the order they were added, edges refer to those numbers. Each step has the SHA-256 of its
+        class' source, so that a change of the code - not only of the parameters - changes it.
+
+        :return: ``name``, ``steps`` (per step its ``name``, ``transformer`` description and ``source`` digest,
+            None if the source is unavailable) and ``edges``
+        """
+        nodes = list(self.processing_graph.nodes())
+        index = {str(node.uuid): position for position, node in enumerate(nodes)}
+        graph = dict(self.processing_graph)
+
+        return {
+            "name": self.name,
+            "steps": [
+                {
+                    "name": node.name,
+                    "transformer": dict(node.transformer),
+                    "source": self.source_digest(type(node.transformer)),
+                }
+                for node in nodes
+            ],
+            "edges": [{"from": index[edge["from"]], "to": index[edge["to"]], "slot": edge["slot"]}
+                      for edge in graph["edges"]],
+        }
+
+    @classmethod
+    def source_digest(cls, klass: type) -> str | None:
+        """
+        The SHA-256 of a class' source.
+
+        :param klass: The class
+        :return: The digest, None if the source is not available - e.g. for a class defined interactively
+        """
+        try:
+            source = inspect.getsource(klass)
+        except (OSError, TypeError):
+            return None
+
+        return hashlib.sha256(source.encode("utf-8")).hexdigest()
+
     def stays_within(self, column: str) -> bool:
         """
         Whether every step combines only rows sharing a value of the column - see :meth:`steps_across`.
@@ -654,6 +700,18 @@ class DataProcessingPipeline(PipelineElement):
 
         self._processing_stats = merged
         return merged
+
+    def load_stats(self, filename: str | Path) -> dict[str, dict[str, Any]]:
+        """
+        Take the statistics of a run as written by :meth:`save_stats` - e.g. of a run whose result is reused.
+
+        :param filename: The file :meth:`save_stats` wrote
+        :return: The statistics, now :func:`processing_stats`
+        """
+        with open(filename) as f:
+            self._processing_stats = yaml.safe_load(f)["steps"] or {}
+
+        return self._processing_stats
 
     def save_stats(self, dir: str | Path | None = None) -> Path:
         """

@@ -9,6 +9,7 @@ import copy
 import os
 import shutil
 import tempfile
+import time
 from collections.abc import Iterable, Sequence
 from logging import INFO, Logger, basicConfig, getLogger
 from pathlib import Path
@@ -20,7 +21,8 @@ import yaml
 
 from damast.core.data_input import DataInput
 from damast.core.dataframe import AnnotatedDataFrame
-from damast.core.dataprocessing import DataProcessingPipeline
+from damast.core.dataprocessing import DAMAST_STATS_SUFFIX, VAEX_STATE_SUFFIX, DataProcessingPipeline
+from damast.core.digest import Digest
 from damast.core.metadata import MetaData, ValidationMode
 from damast.core.partitions import GroupPartitions, PartitionCount
 from damast.core.types import DataFrame
@@ -37,6 +39,7 @@ from damast.ml.evaluation import (
     GaussianMetrics,
 )
 from damast.ml.models.base import BaseModel, ModelInstanceDescription
+from damast.ml.protocol import Protocol, StageComparison, StageRecord, StageStore
 from damast.utils import set_random_seed
 from damast.utils.environment import Environment
 from damast.utils.time import Duration
@@ -428,6 +431,15 @@ class Experiment:
     FEATURES_FILENAME: str = "features.parquet"
     TIMESTAMP_FORMAT: str = "%Y%m%d-%H%M%S"
 
+    #: The directory of the :class:`damast.ml.protocol.StageStore` in the output directory
+    STAGES_DIRNAME: str = "stages"
+
+    #: The split of a run's groups into train, test and validate, in its directory
+    GROUPS_FILENAME: str = "groups.parquet"
+
+    #: Keys of an input's description that do not change the data it reads
+    INPUT_VOLATILE_KEYS: ClassVar[tuple[str, ...]] = ("verify", "mismatches")
+
     learning_task: LearningTask
 
     #: The data, see :class:`damast.core.data_input.DataInput`
@@ -435,6 +447,12 @@ class Experiment:
 
     #: The software of the last run, see :class:`damast.utils.environment.Environment`
     environment: dict[str, Any] | None
+
+    #: The stages of the last run, see :class:`damast.ml.protocol.Protocol`
+    protocol: Protocol
+
+    #: Whether a run reuses and stores the results of its stages, see :class:`damast.ml.protocol.StageStore`
+    stage_store: bool
 
     output_directory: Path
     label: str
@@ -464,6 +482,8 @@ class Experiment:
                  environment: dict[str, Any] | None = None,
                  partitions: int | PartitionCount | dict[str, Any] = 1,
                  partitioned: dict[str, Any] | None = None,
+                 stage_store: bool = True,
+                 protocol: Protocol | list[dict[str, Any]] | None = None,
                  ):
         """
         :param learning_task:  A description of the machine-learning model setup
@@ -495,6 +515,11 @@ class Experiment:
             :meth:`compute_features`. Instead of a number, a rule deciding it from the input's rows, e.g.
             :class:`damast.core.partitions.RowsPerPartition` - or its description from a report
         :param partitioned: The parts of an earlier run, as its report recorded them - replaced by :meth:`run`
+        :param stage_store: Whether a run takes the features from the store in the output directory (see
+            :attr:`STAGES_DIRNAME`) when an earlier run computed them from the same input, pipeline and code - and
+            stores those it computes; False to compute and store nothing, e.g. to verify a run
+        :param protocol: The stages of an earlier run, as its report recorded them - replaced by :meth:`run`, see
+            :meth:`verify`
         :raise ValueError: If partitions is a number less than 1
         """
         if isinstance(learning_task, LearningTask):
@@ -534,6 +559,9 @@ class Experiment:
         self.partitions = PartitionCount.create(partitions)
         self.partitioned = partitioned
 
+        self.stage_store = stage_store
+        self.protocol = Protocol.create(protocol)
+
     @classmethod
     def from_file(cls,
                   filename: str | Path) -> Experiment:
@@ -561,12 +589,21 @@ class Experiment:
                                     label: str) -> Path:
         """Create an experiment directory inside the output directory.
 
-        The created directory is prefixed with a time-stamp indicating when it was created.
+        The created directory is prefixed with a time-stamp indicating when it was created - and numbered if a
+        directory of the same second exists, e.g. of a run whose stages were all reused.
 
         """
         prefix = datetime.datetime.now(datetime.timezone.utc).strftime(cls.TIMESTAMP_FORMAT)
-        experiment_dir = base_dir / f"{prefix}-{label}"
-        experiment_dir.mkdir(exist_ok=False, parents=True)
+        Path(base_dir).mkdir(parents=True, exist_ok=True)
+        experiment_dir = Path(base_dir) / f"{prefix}-{label}"
+        number = 1
+        while True:
+            try:
+                experiment_dir.mkdir()
+                break
+            except FileExistsError:
+                number += 1
+                experiment_dir = Path(base_dir) / f"{prefix}-{number}-{label}"
 
         Experiment.touch_marker(experiment_dir)
 
@@ -679,6 +716,189 @@ class Experiment:
             partitions.append(groups[from_idx:to_idx])
             from_idx = to_idx
         return partitions
+
+    def input_stage(self) -> StageRecord:
+        """
+        The record of the input: its description - with the checksums of its files - as it was loaded.
+
+        :return: The record; ``determined_by`` holds per part of the description its digest
+        """
+        description = {key: value for key, value in self.input_data.describe().items()
+                       if key not in self.INPUT_VOLATILE_KEYS}
+
+        return StageRecord.create("input",
+                                  determined_by={key: Digest.of_data(value) for key, value in description.items()},
+                                  digest={},
+                                  reusable=False)
+
+    def features_determined_by(self, input_key: str) -> tuple[dict[str, Any], bool]:
+        """
+        What determines the features: the input, each step of the pipeline with the source of its class, the
+        columns the task reads, the filter of the groups, and the versions of damast and polars.
+
+        Not the partitions - the features are those of one run, see :meth:`compute_features`.
+
+        :param input_key: The key of the input's record
+        :return: The parts, each a plain value or digest - and whether they capture all that determines the
+            features: not if a step's source is not available, or damast has uncommitted changes, which may lie
+            outside the steps
+        """
+        task = self.learning_task
+        fingerprint = task.pipeline.fingerprint()
+
+        determined_by = {
+            "input": input_key,
+            "pipeline": Digest.of_data({"name": fingerprint["name"], "edges": fingerprint["edges"]}),
+        }
+        for index, step in enumerate(fingerprint["steps"]):
+            determined_by[f"step.{index:02d}.{step['name']}"] = Digest.of_data(step)
+
+        determined_by.update({
+            "columns": task.columns,
+            "group_column": task.group_column,
+            "sequence_length": None if isinstance(task, _WINDOW_TASKS) else task.sequence_length,
+            "damast": {key: value for key, value in (self.environment or {}).get("damast", {}).items()
+                       if key != "dirty"},
+            "polars": pl.__version__,
+        })
+
+        dirty = bool((self.environment or {}).get("damast", {}).get("dirty"))
+        complete = all(step["source"] is not None for step in fingerprint["steps"])
+        return determined_by, complete and not dirty
+
+    def features_stage(self,
+                       adf: AnnotatedDataFrame,
+                       run_dir: Path,
+                       input_key: str) -> AnnotatedDataFrame:
+        """
+        The features of a run - from the stage store if an earlier run computed them from what determines them
+        now (:meth:`features_determined_by`), otherwise computed (:meth:`compute_features`) and stored.
+
+        Recorded in :attr:`protocol`, with the digest of the features' content.
+
+        :param adf: The input dataframe
+        :param run_dir: Directory of the run
+        :param input_key: The key of the input's record
+        :return: The task's columns of the features, read from the run's :attr:`FEATURES_FILENAME`
+        """
+        start = time.monotonic()
+        determined_by, reusable = self.features_determined_by(input_key)
+        key = Digest.of_data(determined_by)
+
+        store = None
+        if self.stage_store and reusable:
+            store = StageStore(self.output_directory / self.STAGES_DIRNAME)
+        elif self.stage_store:
+            _log.info(f"{self.__class__.__name__}: the features are not stored - damast has uncommitted changes"
+                      f" or a step's source is not available")
+
+        if store is not None:
+            stored = store.lookup("features", key, digest_of=self.features_digest)
+            if stored is not None:
+                entry = store.entry("features", key)
+                features = self.reuse_features(entry, run_dir)
+                self.protocol.record(stored.model_copy(update={"reused": True,
+                                                               "seconds": time.monotonic() - start}))
+                _log.info(f"{self.__class__.__name__}: features reused from {entry}")
+                return features
+
+        features = self.compute_features(adf, run_dir=run_dir)
+        record = self.protocol.record(StageRecord.create("features",
+                                                         determined_by=determined_by,
+                                                         digest=Digest.of_frame(features.lazyframe),
+                                                         reusable=reusable,
+                                                         seconds=time.monotonic() - start))
+        if store is not None:
+            # the pipeline's files are written again by the next run, in place
+            store.store(record,
+                        files=[run_dir / self.FEATURES_FILENAME],
+                        copies=[file for file in self.pipeline_files() if file.is_file()])
+
+        return features
+
+    @classmethod
+    def features_digest(cls, directory: Path) -> dict[str, Any]:
+        """The digest of the features in a directory - of their content, see :meth:`Digest.of_frame`."""
+        return Digest.of_frame(pl.scan_parquet(directory / cls.FEATURES_FILENAME))
+
+    def pipeline_files(self) -> list[Path]:
+        """The files a run of the pipeline leaves besides its result: its state and its statistics."""
+        pipeline = self.learning_task.pipeline
+        return [
+            self.output_directory / f"{pipeline.name}{VAEX_STATE_SUFFIX}",
+            Path(pipeline.base_dir) / f"{pipeline.name}{DAMAST_STATS_SUFFIX}",
+        ]
+
+    def reuse_features(self, entry: Path, run_dir: Path) -> AnnotatedDataFrame:
+        """
+        Take the features of a run from a stage store's entry - as :meth:`compute_features` leaves them: in the
+        run's directory, with the pipeline, its state and its statistics.
+
+        :param entry: The entry's directory
+        :param run_dir: Directory of the run
+        :return: The task's columns of the features, read from the run's :attr:`FEATURES_FILENAME`
+        """
+        pipeline = self.learning_task.pipeline
+        pipeline.save(dir=self.output_directory)
+        self.partitioned = None
+
+        filename = run_dir / self.FEATURES_FILENAME
+        StageStore.link(entry / self.FEATURES_FILENAME, filename)
+
+        for file in self.pipeline_files():
+            stored = entry / file.name
+            if stored.is_file():
+                file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(stored, file)
+
+        stats_file = self.pipeline_files()[1]
+        if stats_file.is_file():
+            pipeline.load_stats(stats_file)
+
+        return AnnotatedDataFrame.from_file(filename)
+
+    def split_stage(self, groups_file: Path, strata: bool) -> StageRecord:
+        """
+        The record of the split of the groups - determined by the features' content, the seed and the ratios.
+
+        :param groups_file: The split, as the run wrote it
+        :param strata: Whether the groups were split per stratum
+        :return: The record
+        """
+        features = self.protocol.get("features")
+        return StageRecord.create("split",
+                                  determined_by={
+                                      "features": Digest.of_data(features.digest if features else None),
+                                      "seed": self.seed,
+                                      "ratios": list(self._split_data_ratios),
+                                      "strata": strata,
+                                  },
+                                  digest=Digest.of_frame(pl.scan_parquet(groups_file)),
+                                  reusable=False)
+
+    @classmethod
+    def verify(cls,
+               report_file: str | Path,
+               output_directory: str | Path | None = None) -> list[StageComparison]:
+        """
+        Rerun an experiment from its report, reusing nothing, and compare each stage with the report's protocol.
+
+        :param report_file: The report of the run, see :meth:`run`
+        :param output_directory: Where the rerun goes - by default where the run went, in a new run directory
+        :return: Per stage of the report's protocol its comparison, see :meth:`damast.ml.protocol.Protocol.compare`
+        :raise ValueError: If the report has no protocol
+        """
+        experiment = cls.from_file(report_file)
+        recorded = experiment.protocol
+        if not len(recorded):
+            raise ValueError(f"{cls.__name__}.verify: the report {report_file} has no protocol")
+
+        experiment.stage_store = False
+        if output_directory is not None:
+            experiment.output_directory = Path(output_directory)
+
+        experiment.run()
+        return recorded.compare(experiment.protocol)
 
     def compute_features(self,
                          adf: AnnotatedDataFrame,
@@ -1263,6 +1483,8 @@ class Experiment:
         # We remove values that are outside the Min/Max value defined in the specification
         adf = self.input_data.load()
         self.environment = Environment.describe()
+        self.protocol = Protocol()
+        input_stage = self.protocol.record(self.input_stage())
 
         if not isinstance(self.learning_task, ForecastTask | ClassificationTask):
             raise NotImplementedError(
@@ -1292,7 +1514,7 @@ class Experiment:
 
         experiment_dir = self.create_experiment_directory(base_dir=self.output_directory,
                                                           label=self.label)
-        features = self.compute_features(adf, run_dir=experiment_dir)
+        features = self.features_stage(adf, run_dir=experiment_dir, input_key=input_stage.key)
         strata = None
         if isinstance(self.learning_task, ClassificationTask):
             strata = GroupWindowAccessor(df=features, group_column=group_column,
@@ -1307,10 +1529,12 @@ class Experiment:
 
         # the run keeps its own copy of the pipeline and its split, so that it can be evaluated later
         self.learning_task.pipeline.save(dir=experiment_dir)
+        groups_file = experiment_dir / self.GROUPS_FILENAME
         pl.concat([partition.with_columns(pl.lit(name).alias("partition"))
                    for name, partition in zip(["train", "test", "validate"],
                                               [train_group, test_group, validate_group])]
-                  ).write_parquet(experiment_dir / "groups.parquet")
+                  ).write_parquet(groups_file)
+        self.protocol.record(self.split_stage(groups_file, strata=strata is not None))
 
         self._trained_models = []
         for model_instance_description in self.learning_task.models:
@@ -1375,3 +1599,5 @@ class Experiment:
         yield "environment", self.environment
         yield "partitions", PartitionCount.describe_count(self.partitions)
         yield "partitioned", self.partitioned
+        yield "stage_store", self.stage_store
+        yield "protocol", self.protocol.to_list()
