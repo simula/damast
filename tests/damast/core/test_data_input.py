@@ -64,6 +64,56 @@ def test_verify_names_the_changed_and_the_missing_files(files, tmp_path):
     assert mismatches[1] == "part-1.parquet: missing"
 
 
+def _count_hashing(monkeypatch) -> list:
+    """The files Checksums.sha256 reads from now on."""
+    hashed = []
+    original = Checksums.sha256.__func__
+    monkeypatch.setattr(Checksums, "sha256", classmethod(lambda cls, path: hashed.append(path) or original(cls, path)))
+    return hashed
+
+
+def test_verify_reads_only_the_files_the_cache_does_not_cover(files, tmp_path, monkeypatch):
+    cache = tmp_path / "cache" / "checksums.parquet"
+    checksums = Checksums.compute(files, base_dir=tmp_path, cache_file=cache)
+    hashed = _count_hashing(monkeypatch)
+
+    assert Checksums.verify(checksums, base_dir=tmp_path, cache_file=cache) == []
+    assert hashed == []
+
+    # without the cache, every file is read
+    assert Checksums.verify(checksums, base_dir=tmp_path) == []
+    assert hashed == files
+
+
+def test_verify_hashes_a_changed_file_and_adds_it_to_the_cache(files, tmp_path, monkeypatch):
+    cache = tmp_path / "checksums.parquet"
+    checksums = Checksums.compute(files, base_dir=tmp_path)
+    hashed = _count_hashing(monkeypatch)
+
+    # the first verification fills the cache, the second reads nothing
+    assert Checksums.verify(checksums, base_dir=tmp_path, cache_file=cache) == []
+    assert Checksums.verify(checksums, base_dir=tmp_path, cache_file=cache) == []
+    assert hashed == files
+
+    hashed.clear()
+    original = files[0].read_bytes()
+    files[0].write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+
+    mismatches = Checksums.verify(checksums, base_dir=tmp_path, cache_file=cache)
+
+    assert mismatches == ["part-0.parquet: content changed"]
+    assert hashed == [files[0]]
+
+
+def test_verify_logs_a_cache_it_cannot_write(files, tmp_path, caplog):
+    checksums = Checksums.compute(files, base_dir=tmp_path)
+    blocked = tmp_path / "blocked"
+    blocked.write_text("a file, not a directory")
+
+    assert Checksums.verify(checksums, base_dir=tmp_path, cache_file=blocked / "checksums.parquet") == []
+    assert "cannot write the checksum cache" in caplog.text
+
+
 def test_a_file_input_records_its_checksums_and_round_trips(files):
     data_input = FileInput(files=files)
     adf = data_input.load()

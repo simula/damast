@@ -434,7 +434,11 @@ class Experiment:
     GROUPS_FILENAME: str = "groups.parquet"
 
     #: Keys of an input's description that do not change the data it reads
-    INPUT_VOLATILE_KEYS: ClassVar[tuple[str, ...]] = ("verify", "mismatches")
+    INPUT_VOLATILE_KEYS: ClassVar[tuple[str, ...]] = (
+        "verify",
+        "mismatches",
+        "cache_file",
+    )
 
     learning_task: LearningTask
 
@@ -785,7 +789,7 @@ class Experiment:
         if self.stage_store and reusable:
             store = StageStore(self.output_directory / self.STAGES_DIRNAME)
         elif self.stage_store:
-            _log.info(f"{self.__class__.__name__}: the features are not stored - damast has uncommitted changes"
+            logger.info(f"{self.__class__.__name__}: the features are not stored - damast has uncommitted changes"
                       f" or a step's source is not available")
 
         if store is not None:
@@ -795,7 +799,7 @@ class Experiment:
                 features = self.reuse_features(entry, run_dir)
                 self.protocol.record(stored.model_copy(update={"reused": True,
                                                                "seconds": time.monotonic() - start}))
-                _log.info(f"{self.__class__.__name__}: features reused from {entry}")
+                logger.info(f"{self.__class__.__name__}: features reused from {entry}")
                 return features
 
         features = self.compute_features(adf, run_dir=run_dir)

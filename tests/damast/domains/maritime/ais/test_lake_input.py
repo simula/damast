@@ -6,7 +6,7 @@ import pytest
 import yaml
 
 from damast.core.dataprocessing import DAMAST_STATS_SUFFIX
-from damast.core.data_input import DataInput
+from damast.core.data_input import Checksums, DataInput
 from damast.core.dataframe import AnnotatedDataFrame
 from damast.core.partitions import RowsPerPartition
 from damast.domains.maritime.ais import AISDataLake, AISLakeInput, AISVesselIndex, VesselSelection
@@ -133,6 +133,32 @@ def test_an_input_from_the_lake_needs_no_index(index, lake_dir, tmp_path):
 
     with pytest.raises(ValueError, match="no file of"):
         AISLakeInput.from_lake(lake, sources=["aisdk"], date_from=dt.date(2027, 1, 1))
+
+
+def test_an_input_from_the_lake_verifies_its_files_by_the_cache(lake_dir, tmp_path, monkeypatch):
+    lake = AISDataLake(lake_dir)
+    cache = tmp_path / "checksums.parquet"
+    data_input = AISLakeInput.from_lake(lake, sources=["aisdk"], cache_file=cache)
+
+    reloaded = DataInput.create(data_input.describe())
+    assert reloaded.cache_file == cache
+
+    hashed = []
+    original = Checksums.sha256.__func__
+    monkeypatch.setattr(Checksums, "sha256", classmethod(lambda cls, path: hashed.append(path) or original(cls, path)))
+
+    reloaded.load()
+    assert hashed == []
+
+    # a verification by the cache still notices a changed file - same size, other content
+    changed = lake_dir / data_input.checksums[0].path
+    content = bytearray(changed.read_bytes())
+    content[len(content) // 2] ^= 1
+    changed.write_bytes(bytes(content))
+    with pytest.raises(ValueError, match="changed since they were recorded"):
+        reloaded.load()
+
+    assert hashed == [changed]
 
 
 def test_an_input_from_the_lake_filters_vessels_and_rows(lake_dir):

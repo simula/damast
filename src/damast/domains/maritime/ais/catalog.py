@@ -355,13 +355,15 @@ class AISDataLake:
         return [LakeFileChecksum(source=source, day=day, **checksum.model_dump())
                 for (source, day), checksum in zip(located, checksums, strict=True)]
 
-    def verify(self, checksums: Iterable[FileChecksum]) -> list[str]:
+    def verify(self, checksums: Iterable[FileChecksum], cache_file: Path | str | None = None) -> list[str]:
         """The files of this lake that are no longer as recorded.
 
         :param checksums: The recorded checksums, e.g. of :meth:`checksums`
+        :param cache_file: A cache of the checksums, as :meth:`checksums` keeps it - an unchanged file (same size
+            and modification time) with the recorded SHA-256 is not read again
         :return: A message per file that is missing, or whose size or content changed - empty if all match
         """
-        return Checksums.verify(checksums, base_dir=self.base_dir)
+        return Checksums.verify(checksums, base_dir=self.base_dir, cache_file=cache_file)
 
     def _locate(self, file: Path) -> tuple[str, dt.date]:
         """The source and day of a file of this lake, from its ``source=<name>/[year=<year>/]date=<day>``

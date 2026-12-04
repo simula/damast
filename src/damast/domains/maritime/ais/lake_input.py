@@ -63,6 +63,8 @@ class AISLakeInput(DataInput):
     :param verify: Whether a changed file or mapping is an error; if not, it is logged and listed in
         :attr:`mismatches`
     :param mismatches: The mismatches a report recorded - replaced by those of the next :meth:`load`
+    :param cache_file: The cache of the checksums, local to a machine - :meth:`load` reads only the files it
+        does not cover, or that changed since, to verify them; None to read every file
     """
 
     #: Name of the checksum cache :meth:`from_selection` keeps next to the index
@@ -86,6 +88,7 @@ class AISLakeInput(DataInput):
     annotations: dict[str, dict[str, str]]
     verify: bool
     mismatches: list[str]
+    cache_file: Path | None
 
     def __init__(self,
                  lake: str | Path,
@@ -97,7 +100,8 @@ class AISLakeInput(DataInput):
                  mapping_digest: str = "",
                  annotations: dict[str, dict[str, str]] | None = None,
                  verify: bool = True,
-                 mismatches: list[str] | None = None):
+                 mismatches: list[str] | None = None,
+                 cache_file: str | Path | None = None):
         self.lake = Path(lake)
         self.selection = VesselSelection.model_validate(selection)
         self.checksums = [LakeFileChecksum.model_validate(f) for f in files]
@@ -111,6 +115,7 @@ class AISLakeInput(DataInput):
         self.annotations = dict(annotations or {})
         self.verify = verify
         self.mismatches = list(mismatches or [])
+        self.cache_file = None if cache_file is None else Path(cache_file)
 
     @classmethod
     def from_lake(cls,
@@ -134,7 +139,7 @@ class AISLakeInput(DataInput):
         :param mmsis: The vessels to read, all if None
         :param where: See :class:`AISLakeInput`
         :param columns: The canonical columns to read, all mapped ones if None
-        :param cache_file: Cache of the checksums, none if None
+        :param cache_file: Cache of the checksums - to record them and later to verify them; none if None
         :param verify: See :class:`AISLakeInput`
         :return: The input
         :raise ValueError: If no file is in the sources and days
@@ -163,7 +168,8 @@ class AISLakeInput(DataInput):
                    where=where,
                    mapping_digest=lake.mapping_digest,
                    annotations=source_annotations,
-                   verify=verify)
+                   verify=verify,
+                   cache_file=cache_file)
 
     @classmethod
     def source_annotations(cls,
@@ -228,7 +234,8 @@ class AISLakeInput(DataInput):
                    columns=columns,
                    mapping_digest=lake.mapping_digest,
                    annotations=cls.source_annotations(lake, files, checksums),
-                   verify=verify)
+                   verify=verify,
+                   cache_file=cache_file)
 
     @property
     def files(self) -> list[Path]:
@@ -250,7 +257,11 @@ class AISLakeInput(DataInput):
             raise ValueError(f"{self.__class__.__name__}: the mapping file of {self.lake} changed since the files"
                              f" were recorded - pass verify=False to read them anyway")
 
-        self.mismatches = FileInput.check(self.checksums, verify=self.verify, owner=self, base_dir=self.lake)
+        self.mismatches = FileInput.check(self.checksums,
+                                          verify=self.verify,
+                                          owner=self,
+                                          base_dir=self.lake,
+                                          cache_file=self.cache_file)
         if mapping_changed:
             self.mismatches.insert(0, f"{AISDataLake.SOURCE_MAPPING_FILENAME}: changed")
 
@@ -287,6 +298,7 @@ class AISLakeInput(DataInput):
             "mapping_digest": self.mapping_digest,
             "annotations": self.annotations,
             "verify": self.verify,
+            "cache_file": None if self.cache_file is None else str(self.cache_file),
         }
         if self.mismatches:
             data["mismatches"] = list(self.mismatches)
