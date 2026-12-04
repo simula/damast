@@ -438,7 +438,11 @@ class Experiment:
     GROUPS_FILENAME: str = "groups.parquet"
 
     #: Keys of an input's description that do not change the data it reads
-    INPUT_VOLATILE_KEYS: ClassVar[tuple[str, ...]] = ("verify", "mismatches")
+    INPUT_VOLATILE_KEYS: ClassVar[tuple[str, ...]] = (
+        "verify",
+        "mismatches",
+        "cache_file",
+    )
 
     learning_task: LearningTask
 
