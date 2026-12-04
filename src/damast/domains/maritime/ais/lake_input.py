@@ -33,6 +33,7 @@ from damast.core.data_input import DataInput, FileInput
 from damast.core.dataframe import AnnotatedDataFrame
 from damast.core.metadata import DataSpecification, MetaData
 from damast.domains.maritime.ais.catalog import SORT_COLUMNS, AISDataLake, LakeFileChecksum
+from damast.domains.maritime.ais.decoding import AISDecoder
 from damast.domains.maritime.ais.vessel_index import AISVesselIndex, VesselSelection
 
 logger = logging.getLogger(__name__)
@@ -45,7 +46,7 @@ __all__ = [
 class AISLakeInput(DataInput):
     """
     The vessels a selection picks from an `AISDataLake`, in the canonical schema with a ``source`` column,
-    sorted by MMSI and time.
+    sorted by MMSI and time - coded columns reported as text decoded to their codes (`AISDecoder.with_codes`).
 
     Built by :meth:`from_lake` or :meth:`from_selection`; the arguments are those a report recorded.
 
@@ -264,6 +265,9 @@ class AISLakeInput(DataInput):
         frames = []
         for checksum in self.checksums:
             frame = lake.scan_source(checksum.source, [self.lake / checksum.path], columns=self.columns)
+
+            # e.g. aisdk reports the navigational status and ship type as text
+            frame = AISDecoder.with_codes(frame)
 
             # per file the vessels an index found in it, otherwise those selected
             vessels = self.mmsis.get(checksum.path, self.selection.mmsis)

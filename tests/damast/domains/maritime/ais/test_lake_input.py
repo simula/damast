@@ -5,10 +5,11 @@ import polars as pl
 import pytest
 import yaml
 
-from damast.core.dataprocessing import DAMAST_STATS_SUFFIX
+from damast.core.dataprocessing import DAMAST_STATS_SUFFIX, DataProcessingPipeline
 from damast.core.data_input import Checksums, DataInput
 from damast.core.dataframe import AnnotatedDataFrame
 from damast.core.partitions import RowsPerPartition
+from damast.data_handling.transformers.augmenters import OneHot
 from damast.domains.maritime.ais import AISDataLake, AISLakeInput, AISVesselIndex, VesselSelection
 
 MAPPING = """
@@ -159,6 +160,41 @@ def test_an_input_from_the_lake_verifies_its_files_by_the_cache(lake_dir, tmp_pa
         reloaded.load()
 
     assert hashed == [changed]
+
+
+def test_an_input_from_the_lake_decodes_a_status_reported_as_text(tmp_path):
+    base = tmp_path / "lake"
+    _write(base, "aisdk", dt.date(2026, 6, 1), _aisdk_day(1).with_columns(
+        pl.Series("Navigational status", ["Under way using engine", "Moored", "Unknown value", None])))
+    _write(base, "barentswatch", dt.date(2026, 6, 1), pl.DataFrame({
+        "mmsi": [444],
+        "msgtime": ["2026-06-01T13:00:00Z"],
+        "latitude": [70.0],
+        "longitude": [20.0],
+        "navigationalStatus": [7],
+    }))
+    mapping = yaml.safe_load(MAPPING)
+    mapping["aisdk"]["columns"]["nav_status"] = "Navigational status"
+    mapping["barentswatch"]["columns"]["nav_status"] = "navigationalStatus"
+    (base / "source-mapping.yaml").write_text(yaml.dump(mapping))
+
+    adf = AISLakeInput.from_lake(AISDataLake(base)).load()
+    frame = adf.collect()
+
+    assert frame.schema["nav_status"] == pl.Int64
+    assert dict(zip(frame["latitude"], frame["nav_status"], strict=True)) == {
+        55.0: 0,
+        55.1: 5,
+        40.0: 15,
+        60.0: None,
+        70.0: 7,
+    }
+
+    status = {str(code): [code] for code in range(9)} | {"other": list(range(9, 15))}
+    pipeline = DataProcessingPipeline(name="status", base_dir=tmp_path).add("status", OneHot(status, unmatched=True),
+                                                                           name_mappings={"x": "nav_status"})
+    one_hot = pipeline.transform(df=adf).collect()
+    assert one_hot["nav_status_5"].to_list() == [float(code == 5) for code in frame["nav_status"]]
 
 
 def test_an_input_from_the_lake_filters_vessels_and_rows(lake_dir):
