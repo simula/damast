@@ -118,6 +118,43 @@ def test_lake_checksums_and_selections_in_year_directories(lake_dir, tmp_path):
     assert data_input.load().collect().height == 4
 
 
+def test_an_input_from_the_lake_needs_no_index(index, lake_dir, tmp_path):
+    lake = AISDataLake(lake_dir)
+    from_index = AISLakeInput.from_selection(index, VesselSelection(sources=("aisdk",)))
+
+    direct = AISLakeInput.from_lake(lake, sources=["aisdk"], cache_file=tmp_path / "checksums.parquet")
+
+    assert direct.load().collect().equals(from_index.load().collect())
+    assert [c.path for c in direct.checksums] == [c.path for c in from_index.checksums]
+    assert (tmp_path / "checksums.parquet").is_file()
+
+    one_day = AISLakeInput.from_lake(lake, sources=["aisdk"], date_from=dt.date(2026, 6, 2))
+    assert [c.day for c in one_day.checksums] == [dt.date(2026, 6, 2)]
+
+    with pytest.raises(ValueError, match="no file of"):
+        AISLakeInput.from_lake(lake, sources=["aisdk"], date_from=dt.date(2027, 1, 1))
+
+
+def test_an_input_from_the_lake_filters_vessels_and_rows(lake_dir):
+    lake = AISDataLake(lake_dir)
+
+    data_input = AISLakeInput.from_lake(lake, mmsis=[111, 444], where="latitude > 55.05 OR source = 'barentswatch'")
+    frame = data_input.load().collect()
+
+    assert sorted(frame.select("mmsi", "source").unique().rows()) == [(111, "aisdk"), (111, "barentswatch"),
+                                                                       (444, "barentswatch")]
+    assert frame.filter(pl.col("source") == "aisdk")["latitude"].to_list() == [55.1, 55.1]
+
+    # the filter is part of the description, so a report reproduces it
+    again = DataInput.create(data_input.describe())
+    assert again.where == data_input.where
+    assert again.selection.mmsis == (111, 444)
+    assert again.load().collect().equals(frame)
+
+    with pytest.raises(Exception):
+        AISLakeInput.from_lake(lake, where="latitude >")
+
+
 def test_a_selection_reads_only_its_vessels(index):
     selection = VesselSelection(sources=("aisdk",), mmsis=(111, 222))
     data_input = AISLakeInput.from_selection(index, selection)

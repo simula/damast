@@ -1,24 +1,30 @@
 """
 A selection of an `AISDataLake` as the data of an experiment - referenced, not copied.
 
-`AISLakeInput.from_selection` resolves a `VesselSelection` with an `AISVesselIndex` into the files and
-vessels to read, and records each file's checksum, the lake's mapping digest and each source's dataset
-annotations (e.g. provider and licence). An experiment stores that description in its report; reading it
-again first checks that the mapping and the files are unchanged.
+`AISLakeInput.from_lake` takes the files of sources and days directly from the lake's directories - optionally
+only some vessels, and only the rows a filter keeps. It needs no index: the filters are applied lazily, and
+polars skips the row groups they rule out (for vessels: in files sorted by MMSI, see
+`AISDataLake.ensure_sorted`). `AISLakeInput.from_selection` resolves a `VesselSelection` with an
+`AISVesselIndex` instead - for selections by an attribute of a vessel, e.g. its ship type or an area.
+
+Either records each file's checksum, the lake's mapping digest and each source's dataset annotations (e.g.
+provider and licence). An experiment stores that description in its report; reading it again first checks that
+the mapping and the files are unchanged.
 
 Example::
 
     lake = AISDataLake("/data/ais")
-    index = AISVesselIndex(lake, cache_dir="/data/ais-index")
-    index.refresh()
-
-    selection = VesselSelection(sources=("aisdk",), date_from=dt.date(2024, 1, 1), date_to=dt.date(2024, 1, 31))
-    experiment = Experiment(learning_task=task, input_data=AISLakeInput.from_selection(index, selection))
+    data = AISLakeInput.from_lake(lake, sources=["aisdk"], date_from=dt.date(2024, 1, 1),
+                                  date_to=dt.date(2024, 1, 31), where="sog > 0.5")
+    experiment = Experiment(learning_task=task, input_data=data)
 """
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, ClassVar
+
+import datetime as dt
+from collections.abc import Iterable
 
 import polars as pl
 
@@ -38,7 +44,7 @@ class AISLakeInput(DataInput):
     The vessels a selection picks from an `AISDataLake`, in the canonical schema with a ``source`` column,
     sorted by MMSI and time.
 
-    Built by :meth:`from_selection`; the arguments are those a report recorded.
+    Built by :meth:`from_lake` or :meth:`from_selection`; the arguments are those a report recorded.
 
     :param lake: Base directory of the lake
     :param selection: The selection, as the `VesselSelection` or its fields
@@ -46,6 +52,8 @@ class AISLakeInput(DataInput):
     :param mmsis: Per file (its path relative to the lake) the vessels to read from it - a file not listed
         is read in full
     :param columns: The canonical columns to read, all mapped ones if None
+    :param where: A filter of the rows, as a polars SQL expression over the canonical columns and ``source``,
+        e.g. ``"sog > 0.5 AND nav_status <> 1"``
     :param mapping_digest: The lake's `AISDataLake.mapping_digest` when the files were recorded
     :param annotations: Per source the dataset annotations of its files, e.g. provider and licence
     :param verify: Whether a changed file or mapping is an error; if not, it is logged and listed in
@@ -69,6 +77,7 @@ class AISLakeInput(DataInput):
     checksums: list[LakeFileChecksum]
     mmsis: dict[str, list[int]]
     columns: list[str] | None
+    where: str | None
     mapping_digest: str
     annotations: dict[str, dict[str, str]]
     verify: bool
@@ -80,6 +89,7 @@ class AISLakeInput(DataInput):
                  files: list[LakeFileChecksum | dict[str, Any]],
                  mmsis: dict[str, list[int]] | None = None,
                  columns: list[str] | None = None,
+                 where: str | None = None,
                  mapping_digest: str = "",
                  annotations: dict[str, dict[str, str]] | None = None,
                  verify: bool = True,
@@ -89,10 +99,74 @@ class AISLakeInput(DataInput):
         self.checksums = [LakeFileChecksum.model_validate(f) for f in files]
         self.mmsis = {path: list(values) for path, values in (mmsis or {}).items()}
         self.columns = None if columns is None else list(columns)
+        self.where = where
+        if where is not None:
+            # a syntax error shows now, not when the data is read
+            pl.sql_expr(where)
         self.mapping_digest = mapping_digest
         self.annotations = dict(annotations or {})
         self.verify = verify
         self.mismatches = list(mismatches or [])
+
+    @classmethod
+    def from_lake(cls,
+                  lake: AISDataLake,
+                  sources: Iterable[str] | None = None,
+                  date_from: dt.date | None = None,
+                  date_to: dt.date | None = None,
+                  mmsis: Iterable[int] | None = None,
+                  where: str | None = None,
+                  columns: list[str] | None = None,
+                  cache_file: Path | str | None = None,
+                  verify: bool = True) -> AISLakeInput:
+        """
+        The input of sources and days of a lake - without an index: the files come from the lake's directories,
+        the vessels and the filter are applied when the data is read.
+
+        :param lake: The lake
+        :param sources: The sources, all if None
+        :param date_from: The first day, unbounded if None
+        :param date_to: The last day, unbounded if None
+        :param mmsis: The vessels to read, all if None
+        :param where: See :class:`AISLakeInput`
+        :param columns: The canonical columns to read, all mapped ones if None
+        :param cache_file: Cache of the checksums, none if None
+        :param verify: See :class:`AISLakeInput`
+        :return: The input
+        :raise ValueError: If no file is in the sources and days
+        """
+        selection = VesselSelection(sources=None if sources is None else tuple(sorted(sources)),
+                                    mmsis=None if mmsis is None else tuple(sorted(mmsis)),
+                                    date_from=date_from,
+                                    date_to=date_to)
+
+        files = [file for _, _, file in lake.matching_files(date_from, date_to, sources=selection.sources)]
+        if not files:
+            raise ValueError(f"{cls.__name__}.from_lake: no file of {list(selection.sources or lake.sources)}"
+                             f" from {date_from} to {date_to} in {lake.base_dir}")
+
+        checksums = lake.checksums(files, cache_file=cache_file)
+        return cls(lake=lake.base_dir,
+                   selection=selection,
+                   files=checksums,
+                   columns=columns,
+                   where=where,
+                   mapping_digest=lake.mapping_digest,
+                   annotations=cls.source_annotations(lake, files, checksums),
+                   verify=verify)
+
+    @classmethod
+    def source_annotations(cls,
+                           lake: AISDataLake,
+                           files: list[Path],
+                           checksums: list[LakeFileChecksum]) -> dict[str, dict[str, str]]:
+        """Per source the dataset annotations of its first file, e.g. provider and licence."""
+        annotations = {}
+        for source in sorted({c.source for c in checksums}):
+            first = next(file for file, c in zip(files, checksums, strict=True) if c.source == source)
+            annotations[source] = lake.file_annotations(first) or {}
+
+        return annotations
 
     @classmethod
     def from_selection(cls,
@@ -135,18 +209,13 @@ class AISLakeInput(DataInput):
         relative = {file: checksum.path for file, checksum in zip(files, checksums, strict=True)}
         mmsis = {relative[file]: values for file, values in partial.select("file", "mmsi").iter_rows()}
 
-        annotations = {}
-        for source in sorted({c.source for c in checksums}):
-            first = next(file for file, c in zip(files, checksums, strict=True) if c.source == source)
-            annotations[source] = lake.file_annotations(first) or {}
-
         return cls(lake=lake.base_dir,
                    selection=selection,
                    files=checksums,
                    mmsis=mmsis,
                    columns=columns,
                    mapping_digest=lake.mapping_digest,
-                   annotations=annotations,
+                   annotations=cls.source_annotations(lake, files, checksums),
                    verify=verify)
 
     @property
@@ -155,7 +224,8 @@ class AISLakeInput(DataInput):
 
     def load(self) -> AnnotatedDataFrame:
         """
-        The selected vessels - after checking that the mapping and the files are unchanged.
+        The selected vessels, and of them the rows :attr:`where` keeps - after checking that the mapping and the
+        files are unchanged.
 
         :return: The data, with metadata of its columns' types and :attr:`UNITS` only - computing value
             ranges would read the whole selection once more
@@ -176,11 +246,16 @@ class AISLakeInput(DataInput):
         for checksum in self.checksums:
             frame = lake.scan_source(checksum.source, [self.lake / checksum.path], columns=self.columns)
 
-            vessels = self.mmsis.get(checksum.path)
+            # per file the vessels an index found in it, otherwise those selected
+            vessels = self.mmsis.get(checksum.path, self.selection.mmsis)
             if vessels is not None:
-                frame = frame.filter(pl.col("mmsi").cast(pl.Int64, strict=False).is_in(vessels))
+                frame = frame.filter(pl.col("mmsi").cast(pl.Int64, strict=False).is_in(list(vessels)))
 
-            frames.append(frame.with_columns(pl.lit(checksum.source).alias("source")))
+            frame = frame.with_columns(pl.lit(checksum.source).alias("source"))
+            if self.where is not None:
+                frame = frame.filter(pl.sql_expr(self.where))
+
+            frames.append(frame)
 
         lazyframe = pl.concat(frames, how="diagonal_relaxed").sort(SORT_COLUMNS)
         schema = lazyframe.collect_schema()
@@ -196,6 +271,7 @@ class AISLakeInput(DataInput):
             "files": [c.model_dump(mode="json") for c in self.checksums],
             "mmsis": self.mmsis,
             "columns": self.columns,
+            "where": self.where,
             "mapping_digest": self.mapping_digest,
             "annotations": self.annotations,
             "verify": self.verify,

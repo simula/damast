@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import re
+import time
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
@@ -73,6 +74,17 @@ TRACK_COLUMNS = ["mmsi", "timestamp", "latitude", "longitude"]
 
 #: The row order `AISDataLake.ensure_sorted` establishes in each file: by vessel, then time
 SORT_COLUMNS = ["mmsi", "timestamp"]
+
+#: Key of a file's Parquet metadata naming the canonical columns its rows are sorted by, comma-separated - written
+#: by `AISDataLake.ensure_sorted`, so that `AISDataLake.is_sorted` need not read the rows again
+SORTED_BY_KEY = "damast:sorted_by"
+
+#: Rows per row group of a file `AISDataLake.ensure_sorted` writes: a filter on the MMSI of a file sorted by it skips
+#: the other row groups, so smaller groups read less for a few vessels
+SORTED_ROW_GROUP_SIZE = 131_072
+
+#: Seconds between two progress messages of `AISDataLake.ensure_sorted`
+PROGRESS_SECONDS = 30.0
 
 #: The Parquet key/value metadata key under which `AnnotatedDataFrame` saves its metadata
 DAMAST_METADATA_KEY = b"annotated_dataframe"
@@ -481,34 +493,48 @@ class AISDataLake:
     def is_sorted(self, source: str, file: Path, by: list[str] | None = None) -> bool:
         """Whether a file's rows are in order of the canonical columns (nulls last).
 
+        A file `ensure_sorted` wrote says so in its metadata (:data:`SORTED_BY_KEY`) - only the others are read.
+
         :param source: the file's source, whose mapping gives the columns
         :param file: a Parquet file of the source
         :param by: the canonical columns, default :data:`SORT_COLUMNS`
         :raises ValueError: if the source has no mapping, or it maps not all of by
         """
-        keys = self._sort_keys(source, file, list(by or SORT_COLUMNS))
+        by = list(by or SORT_COLUMNS)
+        keys = self._sort_keys(source, file, by)
+        if self.sorted_by(file) == by:
+            return True
+
         names = [key.meta.output_name() for key in keys]
         frame = pl.scan_parquet(file).select(keys).with_row_index("_row").collect()
         order = frame.sort(names, nulls_last=True, maintain_order=True)["_row"]
         return order.equals(frame["_row"])
 
-    def _sort_file(self, source: str, file: Path, by: list[str]) -> None:
-        """Rewrite a file with its rows sorted, keeping its columns and key/value metadata
-        (e.g. damast's); replaced only once the sorted file is written."""
-        frame = pl.read_parquet(file)
-        sorted_frame = frame.sort(self._sort_keys(source, file, by), nulls_last=True, maintain_order=True)
+    @staticmethod
+    def sorted_by(file: Path) -> list[str] | None:
+        """The canonical columns a file's metadata says its rows are sorted by (:data:`SORTED_BY_KEY`), if any."""
+        value = (pq.read_metadata(file).metadata or {}).get(SORTED_BY_KEY.encode())
+        return None if value is None else value.decode().split(",")
 
+    def _sort_file(self, source: str, file: Path, by: list[str]) -> None:
+        """Rewrite a file with its rows sorted, in a streaming pass - keeping its columns and key/value metadata
+        (e.g. damast's), adding :data:`SORTED_BY_KEY`; replaced only once the sorted file is written."""
         # Polars writes its own arrow schema
         metadata = {
             key.decode(): value.decode()
             for key, value in (pq.read_metadata(file).metadata or {}).items()
             if not key.startswith(b"ARROW:")
         }
+        metadata[SORTED_BY_KEY] = ",".join(by)
 
         # Not *.parquet, so matching_files never picks it up
         staged = file.with_name(f".{file.name}.staged")
         try:
-            sorted_frame.write_parquet(staged, metadata=metadata or None)
+            (
+                pl.scan_parquet(file)
+                .sort(self._sort_keys(source, file, by), nulls_last=True, maintain_order=True)
+                .sink_parquet(staged, metadata=metadata, row_group_size=SORTED_ROW_GROUP_SIZE, engine="streaming")
+            )
             os.replace(staged, file)
         finally:
             staged.unlink(missing_ok=True)
@@ -542,15 +568,23 @@ class AISDataLake:
 
             mapped.add(source)
 
+        files = list(self.matching_files(from_time=from_time, to_time=to_time, sources=mapped))
         unsorted = []
-        for source, _, file in self.matching_files(from_time=from_time, to_time=to_time, sources=mapped):
-            if self.is_sorted(source, file, by):
-                continue
+        started = last_progress = time.perf_counter()
+        for number, (source, _, file) in enumerate(files, start=1):
+            if not self.is_sorted(source, file, by):
+                if not dry_run:
+                    self._sort_file(source, file, by)
+                    logger.info(f"AISDataLake.ensure_sorted: sorted {file} by {by}")
+                unsorted.append(file)
 
-            if not dry_run:
-                self._sort_file(source, file, by)
-                logger.info(f"AISDataLake.ensure_sorted: sorted {file} by {by}")
-            unsorted.append(file)
+            now = time.perf_counter()
+            if now - last_progress >= PROGRESS_SECONDS and number < len(files):
+                left = (len(files) - number) * (now - started) / number
+                logger.info(f"AISDataLake.ensure_sorted: {number} of {len(files)} files checked, {len(unsorted)}"
+                            f" {'out of order' if dry_run else 'sorted'} - about {left / 60:.0f} min left")
+                last_progress = now
+
         return unsorted
 
     def by_mmsi_quickview(
