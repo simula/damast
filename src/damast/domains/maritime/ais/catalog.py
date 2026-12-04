@@ -37,6 +37,7 @@ import pyarrow.parquet as pq
 import yaml
 from pydantic import BaseModel, Field, field_validator
 
+from damast.core.constants import DAMAST_METADATA_KEY
 from damast.core.data_input import Checksums, FileChecksum
 from damast.utils.time import Time
 
@@ -85,10 +86,6 @@ SORTED_ROW_GROUP_SIZE = 131_072
 
 #: Seconds between two progress messages of `AISDataLake.ensure_sorted`
 PROGRESS_SECONDS = 30.0
-
-#: The Parquet key/value metadata key under which `AnnotatedDataFrame` saves its metadata
-DAMAST_METADATA_KEY = b"annotated_dataframe"
-
 
 class TimeInterval(BaseModel):
     """The first and last day a source has data for."""
@@ -391,7 +388,7 @@ class AISDataLake:
         :param file: a Parquet file
         :return: the non-empty annotations as strings, None if the file has no (readable) damast metadata
         """
-        raw = (pq.read_metadata(file).metadata or {}).get(DAMAST_METADATA_KEY)
+        raw = (pq.read_metadata(file).metadata or {}).get(DAMAST_METADATA_KEY.encode("utf-8"))
         if raw is None:
             return None
 

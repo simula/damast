@@ -11,7 +11,7 @@ import shutil
 import tempfile
 import time
 from collections.abc import Iterable, Sequence
-from logging import INFO, Logger, basicConfig, getLogger
+import logging
 from pathlib import Path
 from typing import Any, ClassVar, NamedTuple
 
@@ -19,6 +19,7 @@ import numpy as np
 import polars as pl
 import yaml
 
+from damast.core.constants import DAMAST_EXPERIMENT_REPORT
 from damast.core.data_input import DataInput
 from damast.core.dataframe import AnnotatedDataFrame
 from damast.core.dataprocessing import DAMAST_STATS_SUFFIX, VAEX_STATE_SUFFIX, DataProcessingPipeline
@@ -44,8 +45,7 @@ from damast.utils import set_random_seed
 from damast.utils.environment import Environment
 from damast.utils.time import Duration
 
-basicConfig()
-_log: Logger = getLogger(__name__)
+logger: logging.Logger = logging.getLogger(__name__)
 
 __all__ = [
     "ClassificationTask",
@@ -56,10 +56,6 @@ __all__ = [
     "TemporalForecastTask",
     "TrainingParameters"
 ]
-
-#: Name of the report an experiment writes into its run directory
-DAMAST_EXPERIMENT_REPORT: str = "experiment-report.yaml"
-
 
 class TrainingParameters(NamedTuple):
     epochs: int = 10
@@ -938,7 +934,7 @@ class Experiment:
 
         partitions = GroupPartitions.balanced(adf.lazyframe, column=group, count=self.partitions)
         self.partitioned = partitions.describe()
-        _log.info(f"Features in {len(partitions)} parts by '{group}': {self.partitioned['parts']}")
+        logger.info(f"Features in {len(partitions)} parts by '{group}': {self.partitioned['parts']}")
 
         runs = []
 
@@ -1460,7 +1456,7 @@ class Experiment:
         return filename
 
     def run(self,
-            logging_level: int = INFO,
+            logging_level: int = logging.INFO,
             report_filename: str | Path | None = None) -> DataFrame:
         """
         Run the experiment and return evaluation data.
@@ -1474,7 +1470,7 @@ class Experiment:
 
         :return: the evaluation data
         """
-        _log.setLevel(logging_level)
+        logger.setLevel(logging_level)
         if self.seed is not None:
             set_random_seed(self.seed)
             keras.utils.set_random_seed(self.seed)
