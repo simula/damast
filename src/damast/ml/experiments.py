@@ -68,6 +68,8 @@ class TrainingParameters(NamedTuple):
     optimizer: str = "sgd"
     #: Names of keras metrics, None for the learning task's :attr:`LearningTask.default_metrics`
     metrics: list[str] | None = None
+    #: Largest norm of each gradient, which the optimizer clips it to - None for no clipping
+    clipnorm: float | None = None
 
 
 class LearningTask:
@@ -454,6 +456,9 @@ class Experiment:
     #: Whether a run reuses and stores the results of its stages, see :class:`damast.ml.protocol.StageStore`
     stage_store: bool
 
+    #: Features forming a one-hot group, by which the evaluation on fixed windows is broken down
+    evaluation_groups: list[str] | None
+
     output_directory: Path
     label: str
 
@@ -484,6 +489,7 @@ class Experiment:
                  partitioned: dict[str, Any] | None = None,
                  stage_store: bool = True,
                  protocol: Protocol | list[dict[str, Any]] | None = None,
+                 evaluation_groups: list[str] | None = None,
                  ):
         """
         :param learning_task:  A description of the machine-learning model setup
@@ -520,7 +526,10 @@ class Experiment:
             stores those it computes; False to compute and store nothing, e.g. to verify a run
         :param protocol: The stages of an earlier run, as its report recorded them - replaced by :meth:`run`, see
             :meth:`verify`
-        :raise ValueError: If partitions is a number less than 1
+        :param evaluation_groups: Features of the task forming a one-hot group, e.g. a vessel's type - the
+            evaluation on fixed windows then also gives each group's metrics (and skill), by the group of a
+            window's last input step, see :meth:`evaluate_on_windows`
+        :raise ValueError: If partitions is a number less than 1, or an evaluation group is not a feature
         """
         if isinstance(learning_task, LearningTask):
             self.learning_task = learning_task
@@ -555,6 +564,12 @@ class Experiment:
                              f" one of the task's models {model_classes}")
 
         self.reference_model = reference_model
+
+        self.evaluation_groups = None if evaluation_groups is None else list(evaluation_groups)
+        unknown = sorted(set(self.evaluation_groups or []) - set(self.learning_task.features))
+        if unknown:
+            raise ValueError(f"{self.__class__.__name__}.__init__: the evaluation groups {unknown} are not"
+                             f" features of the task")
 
         self.partitions = PartitionCount.create(partitions)
         self.partitioned = partitioned
@@ -1187,7 +1202,8 @@ class Experiment:
               learning_rate: float = 0.1,
               loss_function: str | None = None,
               optimizer: str = "sgd",
-              metrics: list[str] | None = None) -> BaseModel:
+              metrics: list[str] | None = None,
+              clipnorm: float | None = None) -> BaseModel:
         """
         Train a set of machine-learning models on given input data.
         :param suffix: allow to add a training specific suffix to the output folder (otherwise) only the model class name will be used, so only the last training would be kept
@@ -1204,6 +1220,7 @@ class Experiment:
         :param optimizer: Name of a keras optimizer
         :param metrics: Names of keras metrics, None for the learning task's default - none with a
             :class:`damast.ml.losses.GaussianNLL` loss, whose outputs point metrics cannot compare
+        :param clipnorm: Largest norm of each gradient, None for no clipping
 
         :return: model instance
         """
@@ -1216,10 +1233,13 @@ class Experiment:
             # its evaluation on fixed windows gives the metrics of the distribution
             metrics = [] if isinstance(loss_function, losses.GaussianNLL) else self.learning_task.default_metrics
 
+        config = {"learning_rate": learning_rate}
+        if clipnorm is not None:
+            config["clipnorm"] = clipnorm
+
         model.build(loss_function=loss_function,
                     metrics=metrics,
-                    optimizer=keras.optimizers.get({"class_name": optimizer,
-                                                    "config": {"learning_rate": learning_rate}}))
+                    optimizer=keras.optimizers.get({"class_name": optimizer, "config": config}))
 
         # Train model
         model.train(training_data=train_generator,
@@ -1282,7 +1302,9 @@ class Experiment:
         experiment's - forecasts a normal distribution: its metrics are those of the means, plus
         ``metrics["probabilistic"]`` (:meth:`damast.ml.evaluation.GaussianMetrics.compute`), and its
         predictions have the standard deviations as ``predicted_std_<target>_<step>``. With a
-        :attr:`reference_model` each forecast model also gets its ``skill`` relative to it.
+        :attr:`reference_model` each forecast model also gets its ``skill`` relative to it. With
+        :attr:`evaluation_groups`, each model's ``groups`` hold the same per group - its windows, metrics and
+        skill - for the windows whose last input step is in the group.
 
         :param models: The trained models
         :param adf: The dataframe with the features
@@ -1295,6 +1317,7 @@ class Experiment:
         group_ids = windows[group].unique().to_list()
         is_forecast = not isinstance(self.learning_task, ClassificationTask)
         results = {}
+        evaluated = {}
         for model in models:
             batches = self.create_generator(adf, group=group, group_ids=group_ids, infinite=False, windows=windows)
             y_true, y_pred, last_inputs = model.predict_batches(batches)
@@ -1323,13 +1346,50 @@ class Experiment:
                                                                    targets=self.learning_task.targets)
 
             results[model.name] = {"windows": windows.height, "metrics": metrics}
+            evaluated[model.name] = (y_true, y_pred, last_inputs)
 
-        if self.reference_model is not None and is_forecast:
-            reference = f"{self.reference_model}-{self.learning_task.label}"
-            for name, skill in ForecastMetrics.skill_scores(results, reference=reference).items():
-                results[name]["skill"] = skill
+        self._add_skill(results, is_forecast)
+
+        if self.evaluation_groups:
+            for name, groups in self.group_results(evaluated, is_forecast).items():
+                results[name]["groups"] = groups
 
         return results
+
+    def _add_skill(self, results: dict[str, dict[str, Any]], is_forecast: bool) -> None:
+        """Add each forecast model's skill relative to :attr:`reference_model` to its results, if there is one."""
+        if self.reference_model is None or not is_forecast:
+            return
+
+        reference = f"{self.reference_model}-{self.learning_task.label}"
+        for name, skill in ForecastMetrics.skill_scores(results, reference=reference).items():
+            results[name]["skill"] = skill
+
+    def group_results(self,
+                      evaluated: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]],
+                      is_forecast: bool) -> dict[str, dict[str, dict[str, Any]]]:
+        """
+        The results of each model per evaluation group: the windows whose last input step has the group's
+        feature set (above 0.5), their metrics and skill.
+
+        :param evaluated: Per model its true and predicted values and the last input step of each window
+        :param is_forecast: Whether the task is a forecast, which has a skill
+        :return: Per model, per group with windows its results - a group without a window is left out
+        """
+        features = self.learning_task.features
+        grouped: dict[str, dict[str, dict[str, Any]]] = {name: {} for name in evaluated}
+        for feature in self.evaluation_groups or []:
+            in_group = {}
+            for name, (y_true, y_pred, last_inputs) in evaluated.items():
+                mask = last_inputs[:, features.index(feature)] > 0.5
+                if mask.any():
+                    in_group[name] = {"windows": int(mask.sum()), "metrics": self._metrics(y_true[mask], y_pred[mask])}
+
+            self._add_skill(in_group, is_forecast)
+            for name, result in in_group.items():
+                grouped[name][feature] = result
+
+        return grouped
 
     def _loss(self, model: BaseModel, loss_function: str | None = None) -> str | keras.losses.Loss:
         """
@@ -1601,3 +1661,4 @@ class Experiment:
         yield "partitioned", self.partitioned
         yield "stage_store", self.stage_store
         yield "protocol", self.protocol.to_list()
+        yield "evaluation_groups", self.evaluation_groups

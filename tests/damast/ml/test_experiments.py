@@ -718,6 +718,62 @@ def test_baselines_forecast_track_coordinates(tmp_path):
         Experiment(learning_task=task, input_data=dataset, reference_model="Unknown")
 
 
+def test_the_evaluation_on_fixed_windows_is_broken_down_by_a_one_hot_group(tmp_path):
+    from damast.data_handling.transformers import OneHot
+    from damast.domains.maritime.transformers import TrackCoordinates
+    from damast.ml.models.baselines import ConstantPosition, ConstantVelocity
+
+    dataset = _temporal_dataset(tmp_path / "test.parquet")
+    pipeline = (
+        DataProcessingPipeline(name="tracks", base_dir=tmp_path)
+        .add("track", TrackCoordinates(), name_mappings={"group": "mmsi", "sort": "date_time_utc"})
+        .add("parity", OneHot({"even": ["even"], "odd": ["odd"]}), name_mappings={"x": "parity"})
+    )
+    groups = ["parity_even", "parity_odd"]
+    targets = ["track_east_km", "track_north_km"]
+    window, horizon, forecast_length = "10m", "4m", 2
+    task = TemporalForecastTask(
+        label="reference", pipeline=pipeline, features=[*targets, *groups], targets=targets,
+        models=[ModelInstanceDescription(ConstantPosition, {"forecast_length": forecast_length}),
+                ModelInstanceDescription(ConstantVelocity, {
+                    "position_features": targets, "window": window, "forecast_horizon": horizon,
+                    "forecast_length": forecast_length})],
+        group_column="mmsi", timestamp_column="date_time_utc",
+        window=window, sequence_length=5, forecast_horizon=horizon, forecast_length=forecast_length,
+        max_gap="5m", target_reference="last_input", step_features=groups,
+        training_parameters=TrainingParameters(epochs=1, steps_per_epoch=1, validation_steps=1))
+
+    experiment = Experiment(learning_task=task, input_data=dataset, output_directory=tmp_path,
+                            batch_size=16, evaluation_steps=None, seed=7, max_evaluation_windows=100,
+                            split_data_ratios=[0.4, 0.5, 0.1], reference_model="ConstantPosition",
+                            evaluation_groups=groups)
+    report = experiment.run()
+    assert Experiment.from_file(report).evaluation_groups == groups
+
+    for model in ["ConstantPosition-reference", "ConstantVelocity-reference"]:
+        result = experiment._evaluation_report[model]
+        by_group = result["groups"]
+        assert set(by_group) == set(groups)
+
+        # every window is in one group, and the groups' errors make up the overall one
+        windows = [by_group[g]["windows"] for g in groups]
+        assert sum(windows) == result["windows"]
+        ade = sum(by_group[g]["metrics"]["ade"] * n for g, n in zip(groups, windows)) / sum(windows)
+        assert ade == pytest.approx(result["metrics"]["ade"])
+
+    for g in groups:
+        assert experiment._evaluation_report["ConstantPosition-reference"]["groups"][g]["skill"]["ade"] == 0.0
+
+    with pytest.raises(ValueError, match="evaluation groups \\['unknown'\\] are not features"):
+        Experiment(learning_task=task, input_data=dataset, evaluation_groups=["unknown"])
+
+
+def test_training_parameters_clip_the_gradient_norm(tmp_path):
+    parameters = TrainingParameters(clipnorm=1.0)
+    assert TrainingParameters(**parameters._asdict()).clipnorm == 1.0
+    assert TrainingParameters().clipnorm is None
+
+
 class GaussianStepBaseline(Baseline):
     """A forecast of a mean and log-variance for each of ``forecast_length`` steps of all targets."""
 
