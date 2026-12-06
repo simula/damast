@@ -646,7 +646,7 @@ def test_evaluate_experiment_on_other_data(tmp_path):
     # other data: the same vessels again (a source reporting them too) and some new ones
     other = _temporal_dataset(tmp_path / "other.parquet", size=50)
     filename = Experiment.evaluate_experiment(run_dir, input_data=[other, dataset], dataset_label="other",
-                                              exclude_groups=trained.to_list(), seed=1)
+                                              exclude_seen=True, seed=1)
 
     import yaml
     report = yaml.safe_load(Path(filename).read_text())
@@ -825,15 +825,20 @@ class OwnGaussianStepBaseline(GaussianStepBaseline):
 
 
 def test_a_model_trains_with_its_own_loss_next_to_point_forecasts(tmp_path):
+    from damast.data_handling.transformers import OneHot
     from damast.domains.maritime.transformers import TrackCoordinates
     from damast.ml.models.baselines import ConstantPosition
 
     dataset = _temporal_dataset(tmp_path / "test.parquet")
-    pipeline = DataProcessingPipeline(name="tracks", base_dir=tmp_path) \
+    pipeline = (
+        DataProcessingPipeline(name="tracks", base_dir=tmp_path)
         .add("track", TrackCoordinates(), name_mappings={"group": "mmsi", "sort": "date_time_utc"})
+        .add("parity", OneHot({"even": ["even"], "odd": ["odd"]}), name_mappings={"x": "parity"})
+    )
+    groups = ["parity_even", "parity_odd"]
     targets = ["track_east_km", "track_north_km"]
     task = TemporalForecastTask(
-        label="mixed", pipeline=pipeline, features=targets, targets=targets,
+        label="mixed", pipeline=pipeline, features=[*targets, *groups], targets=targets, step_features=groups,
         models=[ModelInstanceDescription(ConstantPosition, {"forecast_length": 2}),
                 ModelInstanceDescription(OwnGaussianStepBaseline, {"forecast_length": 2})],
         group_column="mmsi", timestamp_column="date_time_utc",
@@ -844,7 +849,7 @@ def test_a_model_trains_with_its_own_loss_next_to_point_forecasts(tmp_path):
 
     experiment = Experiment(learning_task=task, input_data=dataset, output_directory=tmp_path,
                             batch_size=16, evaluation_steps=None, seed=7, max_evaluation_windows=50,
-                            reference_model="ConstantPosition")
+                            reference_model="ConstantPosition", evaluation_groups=groups)
     run_dir = Path(experiment.run()).parent
 
     point = experiment._evaluation_report["ConstantPosition-mixed"]
@@ -852,6 +857,11 @@ def test_a_model_trains_with_its_own_loss_next_to_point_forecasts(tmp_path):
     assert "probabilistic" not in point["metrics"]
     assert set(gaussian["metrics"]["probabilistic"]) == {"nll", "coverage_50", "coverage_90", "crps", "std"}
     assert "skill" in gaussian
+    # per group as well, the distribution's metrics
+    for g in groups:
+        assert set(gaussian["groups"][g]["metrics"]["probabilistic"]) == {"nll", "coverage_50", "coverage_90",
+                                                                          "crps", "std"}
+        assert "probabilistic" not in point["groups"][g]["metrics"]
     point_predictions = pl.read_parquet(run_dir / "ConstantPosition-mixed" / "predictions-test.parquet")
     assert not any(c.startswith("predicted_std_") for c in point_predictions.columns)
 

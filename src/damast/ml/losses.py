@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
+
 from damast.ml import keras
 
 __all__ = [
@@ -41,10 +43,21 @@ class GaussianNLL(keras.losses.Loss):
         self.min_log_variance = min_log_variance
         self.max_log_variance = max_log_variance
 
-    def call(self, y_true, y_pred):
-        targets = keras.ops.shape(y_true)[-1]
+    def split(self, y_pred, targets: int):
+        """
+        The means and the log-variances of a model's output - the log-variances bounded as in the loss.
+
+        :param y_pred: The output, the means and then the log-variances along the last axis
+        :param targets: The number of targets
+        :return: The means and the log-variances, as tensors or arrays as given
+        """
         mean, log_variance = y_pred[..., :targets], y_pred[..., targets:]
-        log_variance = keras.ops.clip(log_variance, self.min_log_variance, self.max_log_variance)
+        clip = np.clip if isinstance(y_pred, np.ndarray) else keras.ops.clip
+
+        return mean, clip(log_variance, self.min_log_variance, self.max_log_variance)
+
+    def call(self, y_true, y_pred):
+        mean, log_variance = self.split(y_pred, keras.ops.shape(y_true)[-1])
 
         return 0.5 * keras.ops.mean(math.log(2 * math.pi) + log_variance
                                     + (y_true - mean) ** 2 / keras.ops.exp(log_variance), axis=-1)

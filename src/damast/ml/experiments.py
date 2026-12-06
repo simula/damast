@@ -92,7 +92,10 @@ class LearningTask:
     targets: list[str]
 
     models: list[ModelInstanceDescription]
-    training_parameters: dict[str, Any] | TrainingParameters = TrainingParameters(),
+    training_parameters: TrainingParameters = TrainingParameters()
+
+    #: Attributes of a subclass, which it stores and compares in addition to those of a learning task
+    FIELDS: ClassVar[tuple[str, ...]] = ()
 
     #: Loss and metrics of a training whose parameters name none
     default_loss: ClassVar[str] = "mse"
@@ -174,6 +177,9 @@ class LearningTask:
 
         yield "training_parameters", self.training_parameters._asdict() # type: ignore
 
+        for name in self.FIELDS:
+            yield name, getattr(self, name)
+
     @property
     def columns(self) -> list[str]:
         """The columns of the pipeline's result the task reads: its features and targets."""
@@ -183,16 +189,20 @@ class LearningTask:
         if type(self) is not type(other):
             return False
 
-        for attr in ["pipeline", "features", "targets", "models"]:
-            if getattr(self, attr) != getattr(other, attr):
-                return False
-        return True
+        return all(getattr(self, name) == getattr(other, name)
+                   for name in ["pipeline", "features", "targets", "models", "training_parameters", *self.FIELDS])
 
 
 class ForecastTask(LearningTask):
     sequence_length: int
     forecast_length: int
     group_column: str
+
+    FIELDS: ClassVar[tuple[str, ...]] = (
+        "group_column",
+        "sequence_length",
+        "forecast_length",
+    )
 
     def __init__(self, *,
                  label: str,
@@ -215,24 +225,6 @@ class ForecastTask(LearningTask):
         self.group_column = group_column
         self.sequence_length = sequence_length
         self.forecast_length = forecast_length
-
-    def __eq__(self, other):
-        if type(self) is not type(other):
-            return False
-
-        for attr in ["pipeline", "features", "targets", "models", "group_column", "sequence_length",
-                     "forecast_length", "training_parameters"]:
-            if getattr(self, attr) != getattr(other, attr):
-                return False
-
-        return True
-
-    def __iter__(self):
-        yield from super().__iter__()
-
-        yield "group_column", self.group_column
-        yield "sequence_length", self.sequence_length
-        yield "forecast_length", self.forecast_length
 
     @property
     def columns(self) -> list[str]:
@@ -270,6 +262,16 @@ class TemporalForecastTask(ForecastTask):
     step_features: list[str] | None
     target_reference: str
 
+    FIELDS: ClassVar[tuple[str, ...]] = (
+        *ForecastTask.FIELDS,
+        "timestamp_column",
+        "window",
+        "forecast_horizon",
+        "max_gap",
+        "step_features",
+        "target_reference",
+    )
+
     def __init__(self, *,
                  timestamp_column: str,
                  window: str | float,
@@ -291,24 +293,6 @@ class TemporalForecastTask(ForecastTask):
         self.window = window
         self.forecast_horizon = forecast_horizon
         self.max_gap = max_gap
-
-    def __eq__(self, other):
-        if not super().__eq__(other):
-            return False
-
-        return all(getattr(self, attr) == getattr(other, attr)
-                   for attr in ["timestamp_column", "window", "forecast_horizon", "max_gap",
-                                "step_features", "target_reference"])
-
-    def __iter__(self):
-        yield from super().__iter__()
-
-        yield "timestamp_column", self.timestamp_column
-        yield "window", self.window
-        yield "forecast_horizon", self.forecast_horizon
-        yield "max_gap", self.max_gap
-        yield "step_features", self.step_features
-        yield "target_reference", self.target_reference
 
     @property
     def columns(self) -> list[str]:
@@ -353,6 +337,18 @@ class ClassificationTask(LearningTask):
     step_features: list[str] | None
     balance_classes: bool
 
+    FIELDS: ClassVar[tuple[str, ...]] = (
+        "label_column",
+        "classes",
+        "group_column",
+        "timestamp_column",
+        "window",
+        "sequence_length",
+        "max_gap",
+        "step_features",
+        "balance_classes",
+    )
+
     default_loss: ClassVar[str] = "categorical_crossentropy"
     default_metrics: ClassVar[list[str]] = ["categorical_accuracy"]
 
@@ -389,27 +385,6 @@ class ClassificationTask(LearningTask):
         self.max_gap = max_gap
         self.step_features = step_features
         self.balance_classes = balance_classes
-
-    def __eq__(self, other):
-        if not super().__eq__(other):
-            return False
-        return all(getattr(self, attr) == getattr(other, attr)
-                   for attr in ["label_column", "classes", "group_column", "timestamp_column", "window",
-                                "sequence_length", "max_gap", "step_features", "balance_classes",
-                                "training_parameters"])
-
-    def __iter__(self):
-        yield from super().__iter__()
-
-        yield "label_column", self.label_column
-        yield "classes", self.classes
-        yield "group_column", self.group_column
-        yield "timestamp_column", self.timestamp_column
-        yield "window", self.window
-        yield "sequence_length", self.sequence_length
-        yield "max_gap", self.max_gap
-        yield "step_features", self.step_features
-        yield "balance_classes", self.balance_classes
 
     @property
     def columns(self) -> list[str]:
@@ -1083,7 +1058,7 @@ class Experiment:
         :param infinite: If True, draw random sequences endlessly, as for training
         :param windows: For a window task, one pass over exactly these windows (see
             :func:`evaluation_windows`)
-        :returns: A triplet of (train, test, validation) generators of the input features
+        :returns: The generator of the features and targets of the groups
         """
         task = self.learning_task
         if isinstance(task, ClassificationTask):
@@ -1126,7 +1101,7 @@ class Experiment:
                                           sequence_forecast=self.learning_task.forecast_length,
                                           groups=group_ids,
                                           batch_size=self._batch_size,
-                                          infinite=True)
+                                          infinite=infinite)
         else:
             raise NotImplementedError(
                 f"{self.__class__.__name__}.create_generator: Sorry, but there is currently no support "
@@ -1196,14 +1171,7 @@ class Experiment:
               validate_generator: Sequence,
               output_dir: Path,
               suffix: str = "",
-              epochs: int = 2,
-              steps_per_epoch: int = 10,
-              validation_steps: int = 12,
-              learning_rate: float = 0.1,
-              loss_function: str | None = None,
-              optimizer: str = "sgd",
-              metrics: list[str] | None = None,
-              clipnorm: float | None = None) -> BaseModel:
+              parameters: TrainingParameters | None = None) -> BaseModel:
         """
         Train a set of machine-learning models on given input data.
         :param suffix: allow to add a training specific suffix to the output folder (otherwise) only the model class name will be used, so only the last training would be kept
@@ -1211,42 +1179,35 @@ class Experiment:
         :param train_generator: Generator providing data from training set
         :param validate_generator: Generator providing data from validation set
         :param output_dir: Directory where the model training log, etc. should go
-        :param epochs: Number of epochs
-        :param steps_per_epoch: Steps per epoch
-        :param validation_steps: Number of validation steps
-        :param learning_rate: The learning rate of the optimizer
-        :param loss_function: The loss function, None for the learning task's default - the model's own
-            :attr:`damast.ml.models.base.BaseModel.loss_function` takes precedence
-        :param optimizer: Name of a keras optimizer
-        :param metrics: Names of keras metrics, None for the learning task's default - none with a
-            :class:`damast.ml.losses.GaussianNLL` loss, whose outputs point metrics cannot compare
-        :param clipnorm: Largest norm of each gradient, None for no clipping
+        :param parameters: The parameters of the training, the defaults of :class:`TrainingParameters` if None
 
         :return: model instance
         """
         # NOTE: This should probably be an individual step, as we could re-use an existing model to continue training
         model = self.instantiate_model(model_instance_description, output_dir=output_dir, suffix=suffix)
 
-        loss_function = self._loss(model, loss_function)
+        parameters = parameters or TrainingParameters()
+        loss_function = self._loss(model, parameters.loss_function)
+        metrics = parameters.metrics
         if metrics is None:
             # a forecast of a distribution has more outputs than targets, which point metrics cannot compare -
             # its evaluation on fixed windows gives the metrics of the distribution
             metrics = [] if isinstance(loss_function, losses.GaussianNLL) else self.learning_task.default_metrics
 
-        config = {"learning_rate": learning_rate}
-        if clipnorm is not None:
-            config["clipnorm"] = clipnorm
+        config = {"learning_rate": parameters.learning_rate}
+        if parameters.clipnorm is not None:
+            config["clipnorm"] = parameters.clipnorm
 
         model.build(loss_function=loss_function,
                     metrics=metrics,
-                    optimizer=keras.optimizers.get({"class_name": optimizer, "config": config}))
+                    optimizer=keras.optimizers.get({"class_name": parameters.optimizer, "config": config}))
 
         # Train model
         model.train(training_data=train_generator,
                     validation_data=validate_generator,
-                    epochs=epochs,
-                    steps_per_epoch=steps_per_epoch,
-                    validation_steps=validation_steps)
+                    epochs=parameters.epochs,
+                    steps_per_epoch=parameters.steps_per_epoch,
+                    validation_steps=parameters.validation_steps)
         model.save()
         return model
 
@@ -1325,11 +1286,9 @@ class Experiment:
             log_variance = None
             loss = self._loss(model, self.learning_task.training_parameters.loss_function)
             if is_forecast and isinstance(loss, losses.GaussianNLL):
-                targets = y_true.shape[2]
-                y_pred = y_pred.reshape(*y_true.shape[:2], 2 * targets)
-                y_pred, log_variance = y_pred[..., :targets], y_pred[..., targets:]
                 # the distribution the model was trained for, as its loss bounds it
-                log_variance = np.clip(log_variance, loss.min_log_variance, loss.max_log_variance)
+                targets = y_true.shape[2]
+                y_pred, log_variance = loss.split(y_pred.reshape(*y_true.shape[:2], 2 * targets), targets)
             else:
                 y_pred = y_pred.reshape(y_true.shape)
 
@@ -1340,13 +1299,8 @@ class Experiment:
             self._predictions_frame(windows, y_true, y_pred, last_inputs, std).write_parquet(
                 directory / f"predictions-{dataset_label}.parquet")
 
-            metrics = self._metrics(y_true, y_pred)
-            if log_variance is not None:
-                metrics["probabilistic"] = GaussianMetrics.compute(y_true, y_pred, log_variance,
-                                                                   targets=self.learning_task.targets)
-
-            results[model.name] = {"windows": windows.height, "metrics": metrics}
-            evaluated[model.name] = (y_true, y_pred, last_inputs)
+            results[model.name] = self._window_results(y_true, y_pred, log_variance)
+            evaluated[model.name] = (y_true, y_pred, log_variance, last_inputs)
 
         self._add_skill(results, is_forecast)
 
@@ -1361,18 +1315,40 @@ class Experiment:
         if self.reference_model is None or not is_forecast:
             return
 
-        reference = f"{self.reference_model}-{self.learning_task.label}"
+        reference = self.model_name(self.reference_model)
         for name, skill in ForecastMetrics.skill_scores(results, reference=reference).items():
             results[name]["skill"] = skill
 
+    def model_name(self, model_class: str) -> str:
+        """The name of a trained model of a class, as the experiment's training gives it."""
+        return f"{model_class}{self.model_suffix}"
+
+    @property
+    def model_suffix(self) -> str:
+        """The suffix of the names of the experiment's trained models: its learning task's label."""
+        return f"-{self.learning_task.label}"
+
+    def _window_results(self,
+                        y_true: np.ndarray,
+                        y_pred: np.ndarray,
+                        log_variance: np.ndarray | None) -> dict[str, Any]:
+        """The number of windows and their metrics - with a forecast distribution also ``probabilistic``."""
+        metrics = self._metrics(y_true, y_pred)
+        if log_variance is not None:
+            metrics["probabilistic"] = GaussianMetrics.compute(y_true, y_pred, log_variance,
+                                                               targets=self.learning_task.targets)
+
+        return {"windows": len(y_true), "metrics": metrics}
+
     def group_results(self,
-                      evaluated: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]],
+                      evaluated: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray]],
                       is_forecast: bool) -> dict[str, dict[str, dict[str, Any]]]:
         """
         The results of each model per evaluation group: the windows whose last input step has the group's
         feature set (above 0.5), their metrics and skill.
 
-        :param evaluated: Per model its true and predicted values and the last input step of each window
+        :param evaluated: Per model its true and predicted values, the log-variances of a forecast distribution
+            (else None) and the last input step of each window
         :param is_forecast: Whether the task is a forecast, which has a skill
         :return: Per model, per group with windows its results - a group without a window is left out
         """
@@ -1380,10 +1356,12 @@ class Experiment:
         grouped: dict[str, dict[str, dict[str, Any]]] = {name: {} for name in evaluated}
         for feature in self.evaluation_groups or []:
             in_group = {}
-            for name, (y_true, y_pred, last_inputs) in evaluated.items():
+            for name, (y_true, y_pred, log_variance, last_inputs) in evaluated.items():
                 mask = last_inputs[:, features.index(feature)] > 0.5
                 if mask.any():
-                    in_group[name] = {"windows": int(mask.sum()), "metrics": self._metrics(y_true[mask], y_pred[mask])}
+                    in_group[name] = self._window_results(y_true[mask],
+                                                          y_pred[mask],
+                                                          None if log_variance is None else log_variance[mask])
 
             self._add_skill(in_group, is_forecast)
             for name, result in in_group.items():
@@ -1448,6 +1426,7 @@ class Experiment:
                             *,
                             groups: list[Any] | None = None,
                             exclude_groups: list[Any] | None = None,
+                            exclude_seen: bool = False,
                             max_windows: int | None = None,
                             seed: int | None = None,
                             output_dir: str | Path | None = None) -> Path:
@@ -1463,7 +1442,9 @@ class Experiment:
             :meth:`damast.core.data_input.DataInput.create`
         :param dataset_label: Name of the data, e.g. ``"aisdk"``
         :param groups: If given, only these groups
-        :param exclude_groups: Groups to leave out, e.g. those the models were trained on
+        :param exclude_groups: Groups to leave out
+        :param exclude_seen: If True, also leave out the groups the run trained and validated on (its
+            :attr:`GROUPS_FILENAME`)
         :param max_windows: If given, at most this many windows, drawn at random
         :param seed: If given, the seed of the random draws, see :func:`damast.utils.set_random_seed`
         :param output_dir: Directory of the results, default ``<run_dir>/evaluations/<dataset_label>``
@@ -1476,9 +1457,7 @@ class Experiment:
         if not isinstance(task, _WINDOW_TASKS):
             raise NotImplementedError(f"{cls.__name__}.evaluate_experiment: only for a window task,"
                                       f" not for {task.__class__.__name__}")
-        if seed is not None:
-            set_random_seed(seed)
-            keras.utils.set_random_seed(seed)
+        cls.seed_everything(seed)
 
         output_dir = Path(output_dir) if output_dir is not None else Path(run_dir) / "evaluations" / dataset_label
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -1492,14 +1471,19 @@ class Experiment:
         group = task.group_column
         available = features.lazyframe.select(pl.col(group).unique()).collect()[group].sort()
         selected = available if groups is None else available.filter(available.is_in(list(groups)))
+        exclude_groups = list(exclude_groups or [])
+        if exclude_seen:
+            split = pl.read_parquet(Path(run_dir) / cls.GROUPS_FILENAME)
+            exclude_groups += split.filter(pl.col("partition") != "test")[group].to_list()
+
         excluded = 0
-        if exclude_groups is not None:
-            leave_out = selected.is_in(list(exclude_groups))
+        if exclude_groups:
+            leave_out = selected.is_in(exclude_groups)
             excluded = int(leave_out.sum())
             selected = selected.filter(~leave_out)
 
         windows = experiment.evaluation_windows(features, group, selected.to_list(), max_windows=max_windows)
-        models = [experiment.instantiate_model(mid, output_dir=Path(run_dir), suffix=f"-{task.label}")
+        models = [experiment.instantiate_model(mid, output_dir=Path(run_dir), suffix=experiment.model_suffix)
                   for mid in task.models]
         results = experiment.evaluate_on_windows(models, features, group, windows,
                                                  output_dir=output_dir, dataset_label=dataset_label)
@@ -1535,9 +1519,7 @@ class Experiment:
         :return: the evaluation data
         """
         logger.setLevel(logging_level)
-        if self.seed is not None:
-            set_random_seed(self.seed)
-            keras.utils.set_random_seed(self.seed)
+        self.seed_everything(self.seed)
 
         # Load data and validate it by loading it into the annotated dataframe
         # We remove values that are outside the Min/Max value defined in the specification
@@ -1575,6 +1557,43 @@ class Experiment:
         experiment_dir = self.create_experiment_directory(base_dir=self.output_directory,
                                                           label=self.label)
         features = self.features_stage(adf, run_dir=experiment_dir, input_key=input_stage.key)
+        train_group, test_group, validate_group = self._split_groups(features, experiment_dir)
+
+        self._trained_models = [self.train(model_instance_description=description,
+                                           train_generator=self.create_generator(features, group_column, train_group),
+                                           validate_generator=self.create_generator(features, group_column,
+                                                                                    validate_group),
+                                           output_dir=experiment_dir,
+                                           suffix=self.model_suffix,
+                                           parameters=self.learning_task.training_parameters)
+                                for description in self.learning_task.models]
+
+        self._evaluation_report = self._evaluate_test(features, test_group, experiment_dir)
+        self._timestamp = datetime.datetime.now(datetime.timezone.utc)
+
+        if report_filename is None:
+            filename = experiment_dir / DAMAST_EXPERIMENT_REPORT
+        else:
+            filename = report_filename
+
+        self.save(filename=filename)
+        return filename
+
+    @classmethod
+    def seed_everything(cls, seed: int | None) -> None:
+        """Seed damast's and keras' random draws, unless the seed is None."""
+        if seed is not None:
+            set_random_seed(seed)
+            keras.utils.set_random_seed(seed)
+
+    def _split_groups(self, features: AnnotatedDataFrame, experiment_dir: Path) -> tuple[Any, Any, Any]:
+        """
+        Split the groups into train, test and validate - for a classification stratified by label - and keep the
+        split and the pipeline in the run's directory, so that the run can be evaluated later.
+
+        :return: The groups of train, test and validate
+        """
+        group_column = self.learning_task.group_column
         strata = None
         if isinstance(self.learning_task, ClassificationTask):
             strata = GroupWindowAccessor(df=features, group_column=group_column,
@@ -1587,7 +1606,6 @@ class Experiment:
                                                     ratios=self._split_data_ratios,
                                                     strata=strata)
 
-        # the run keeps its own copy of the pipeline and its split, so that it can be evaluated later
         self.learning_task.pipeline.save(dir=experiment_dir)
         groups_file = experiment_dir / self.GROUPS_FILENAME
         pl.concat([partition.with_columns(pl.lit(name).alias("partition"))
@@ -1596,49 +1614,19 @@ class Experiment:
                   ).write_parquet(groups_file)
         self.protocol.record(self.split_stage(groups_file, strata=strata is not None))
 
-        self._trained_models = []
-        for model_instance_description in self.learning_task.models:
-            train_data_gen = self.create_generator(features,
-                                                   group=group_column,
-                                                   group_ids=train_group)
-            validate = self.create_generator(features,
-                                             group=group_column,
-                                             group_ids=validate_group)
+        return train_group, test_group, validate_group
 
-            model = self.train(
-                suffix=f"-{self.learning_task.label}",
-                model_instance_description=model_instance_description,
-                train_generator=train_data_gen,
-                validate_generator=validate,
-                output_dir=experiment_dir,
-                **self.learning_task.training_parameters._asdict()
-            )
-            self._trained_models.append(model)
-
-        # TODO: This should return a 'REPORT / PROTOCOL' of the whole experiment
+    def _evaluate_test(self, features: AnnotatedDataFrame, test_group: Any, experiment_dir: Path) -> dict[str, Any]:
+        """The evaluation of the trained models on the test groups - on fixed windows, or on drawn batches."""
+        group_column = self.learning_task.group_column
         if self._evaluation_steps is None:
             windows = self.evaluation_windows(features, group=group_column, group_ids=test_group,
                                               max_windows=self.max_evaluation_windows)
-            self._evaluation_report = self.evaluate_on_windows(self._trained_models, features,
-                                                               group=group_column, windows=windows,
-                                                               output_dir=experiment_dir, dataset_label="test")
-        else:
-            test_data_gen = self.create_generator(features,
-                                                  group=group_column,
-                                                  group_ids=test_group)
+            return self.evaluate_on_windows(self._trained_models, features, group=group_column, windows=windows,
+                                            output_dir=experiment_dir, dataset_label="test")
 
-            self._evaluation_report = self.evaluate(test_generator=test_data_gen,
-                                                    steps=self._evaluation_steps)
-
-        self._timestamp = datetime.datetime.now(datetime.timezone.utc)
-
-        if report_filename is None:
-            filename = experiment_dir / DAMAST_EXPERIMENT_REPORT
-        else:
-            filename = report_filename
-
-        self.save(filename=filename)
-        return filename
+        return self.evaluate(test_generator=self.create_generator(features, group_column, test_group),
+                             steps=self._evaluation_steps)
 
     def __eq__(self, other):
         return dict(self) == dict(other)

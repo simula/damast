@@ -24,6 +24,16 @@ def test_the_log_variance_is_bounded():
     assert float(keras.ops.convert_to_numpy(loss)) == pytest.approx(0.5 * (np.log(2 * np.pi) - 2.0), rel=1e-5)
 
 
+def test_an_output_splits_into_means_and_bounded_log_variances():
+    y_pred = np.array([[[1.0, 2.0, -100.0, 0.5]]])
+
+    mean, log_variance = GaussianNLL(min_log_variance=-2.0).split(y_pred, targets=2)
+
+    assert isinstance(log_variance, np.ndarray)
+    assert mean.tolist() == [[[1.0, 2.0]]]
+    assert log_variance.tolist() == [[[-2.0, 0.5]]]
+
+
 def test_a_model_learns_the_spread_of_its_targets():
     rng = np.random.default_rng(0)
     X = np.ones((512, 1), dtype=np.float32)
