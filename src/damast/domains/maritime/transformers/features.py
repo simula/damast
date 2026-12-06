@@ -223,7 +223,7 @@ class Speed(PipelineElement):
         delta_time = self.get_name("delta_time")
 
         df.lazyframe = dataframe.filter(pl.col(delta_time) != 0).with_columns(
-                (pl.col(delta_distance) / (pl.col(delta_time)/3600.0)).alias("speed")
+                (pl.col(delta_distance) / (pl.col(delta_time)/3600.0)).alias(self.get_name("speed"))
         )
         return df
 
