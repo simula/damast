@@ -12,6 +12,7 @@ from damast.data_handling.transformers.augmenters import (
     AddDeltaTime,
     AddUndefinedValue,
     AngleComponents,
+    GroupMode,
     Lag,
     OneHot,
     Ratio,
@@ -29,6 +30,8 @@ __all__ = [
     "KinematicsPipeline",
     "MOTION_FEATURES",
     "NAV_STATUS_FEATURES",
+    "VESSEL_GROUPS",
+    "VESSEL_GROUP_FEATURES",
     "Speed",
     "TrackCoordinates",
     "wrapped_angle",
@@ -58,6 +61,21 @@ MOTION_FEATURES: list[str] = [
     "ml_sog",
     "ml_cog_sin",
     "ml_cog_cos",
+]
+
+#: Groups of vessels that move alike, by their AIS ship type codes - a vessel of any other or no type is 'other'
+VESSEL_GROUPS: dict[str, list[int]] = {
+    "cargo": list(range(70, 90)),
+    "passenger": list(range(60, 70)),
+    "fishing": [30],
+    "tug_service": [31, 32, *range(50, 60)],
+    "high_speed": list(range(40, 50)),
+}
+
+#: The columns of the one-hot vessel group, see :meth:`KinematicsPipeline.vessel_groups`
+VESSEL_GROUP_FEATURES: list[str] = [
+    *[f"ml_vessel_group_{name}" for name in VESSEL_GROUPS],
+    "ml_vessel_group_other",
 ]
 
 # Scales of the kinematic features: a typical upper value of each, so that the inputs are of order 1
@@ -638,3 +656,32 @@ class KinematicsPipeline:
             pipeline.add(f"{feature}_defined", AddUndefinedValue(0.0), name_mappings={"x": feature})
 
         return pipeline
+
+    @classmethod
+    def vessel_groups(cls,
+                      name: str,
+                      base_dir: str | Path,
+                      *,
+                      group: str = "mmsi",
+                      ship_type: str = "ship_type") -> DataProcessingPipeline:
+        """
+        The group of each vessel (:data:`VESSEL_GROUPS`) as one-hot model inputs :data:`VESSEL_GROUP_FEATURES` -
+        from its most common reported ship type (``vessel_ship_type``), 'not available' (0) only if it reports
+        no other.
+
+        :param name: Name of the pipeline
+        :param base_dir: Base directory of the pipeline
+        :param group: Column of the vessel
+        :param ship_type: Column of the ship type codes, e.g. as `AISLakeInput` decodes them
+        :return: The pipeline, e.g. to extend another one with
+        """
+        columns = {f"{{{{x}}}}_{group_name}": f"ml_vessel_group_{group_name}" for group_name in VESSEL_GROUPS}
+        columns["{{x}}_unmatched"] = "ml_vessel_group_other"
+
+        return (
+            DataProcessingPipeline(name=name, base_dir=base_dir)
+            .add("vessel_ship_type", GroupMode(unavailable=0),
+                 name_mappings={"group": group, "x": ship_type, "out": "vessel_ship_type"})
+            .add("ml_vessel_group", OneHot(VESSEL_GROUPS, unmatched=True),
+                 name_mappings={"x": "vessel_ship_type", **columns})
+        )

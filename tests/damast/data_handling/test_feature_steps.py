@@ -6,7 +6,7 @@ import pytest
 
 from damast.core.dataframe import AnnotatedDataFrame
 from damast.core.dataprocessing import DataProcessingPipeline
-from damast.data_handling.transformers import AngleComponents, Indicator, Lag, OneHot, Ratio, Rescale
+from damast.data_handling.transformers import AngleComponents, GroupMode, Indicator, Lag, OneHot, Ratio, Rescale
 
 
 def _run(tmp_path, frame: pl.DataFrame, step, **name_mappings) -> pl.DataFrame:
@@ -132,3 +132,24 @@ def test_a_one_hot_pipeline_saves_and_loads_with_its_columns(tmp_path):
 def test_one_hot_rejects_ambiguous_categories(categories, unmatched, error):
     with pytest.raises(ValueError, match=error):
         OneHot(categories, unmatched=unmatched)
+
+
+def test_group_mode_is_the_most_common_value_of_each_group(tmp_path):
+    frame = pl.DataFrame({
+        "g": [1, 1, 1, 1, 2, 2, 3, 3, 4],
+        "x": [70, 70, 30, None, 0, 0, 60, 80, None],
+    })
+
+    out = _run(tmp_path, frame, GroupMode(), group="g", x="x", out="mode")
+
+    # nulls do not count, a tie goes to the smallest value, a group of nulls has none
+    assert out["mode"].to_list() == [70, 70, 70, 70, 0, 0, 60, 60, None]
+    assert out["x"].to_list() == frame["x"].to_list()
+
+
+def test_group_mode_takes_the_unavailable_value_only_without_another(tmp_path):
+    frame = pl.DataFrame({"g": [1, 1, 1, 2, 2], "x": [0, 0, 70, 0, 0]})
+
+    out = _run(tmp_path, frame, GroupMode(unavailable=0), group="g", x="x", out="mode")
+
+    assert out["mode"].to_list() == [70, 70, 70, 0, 0]

@@ -30,6 +30,7 @@ __all__ = [
     "AddUndefinedValue",
     "AngleComponents",
     "BallTreeAugmenter",
+    "GroupMode",
     "Indicator",
     "JoinDataFrameByColumn",
     "Lag",
@@ -551,6 +552,48 @@ class Lag(PipelineElement):
         df.lazyframe = df.lazyframe.sort(group, sort).with_columns(
             pl.col(self.get_name("x")).shift(self.periods).over(group).alias(self.get_name("out"))
         )
+        return df
+
+
+class GroupMode(PipelineElement):
+    """
+    The most common value of a column in each group, as a new column ``out`` on every row of the group - e.g.
+    a vessel's ship type from its reports, some of them missing or wrong.
+
+    Nulls do not count. A value standing for 'not available' (``unavailable``) is taken only for a group
+    without any other value; of equally common values, the smallest.
+
+    Example:
+
+        .. highlight:: python
+        .. code-block:: python
+
+            pipeline.add("vessel_ship_type", GroupMode(unavailable=0),
+                         name_mappings={"group": "mmsi", "x": "ship_type", "out": "vessel_ship_type"})
+
+    :param unavailable: The value meaning 'not available', None if there is none
+    """
+
+    LOCALITY: ClassVar[str | None] = "group"
+
+    unavailable: Any
+
+    def __init__(self, unavailable: Any = None):
+        self.unavailable = unavailable
+
+    @damast.core.describe("The most common value of a column in each group")
+    @damast.core.input({"group": {}, "x": {}})
+    @damast.core.output({"out": {}})
+    def transform(self, df: AnnotatedDataFrame) -> AnnotatedDataFrame:
+        group, x, out = self.get_name("group"), self.get_name("x"), self.get_name("out")
+
+        mode = pl.col(x).drop_nulls().mode().sort().first()
+        if self.unavailable is not None:
+            available = pl.col(x).filter(pl.col(x) != self.unavailable).drop_nulls().mode().sort().first()
+            mode = pl.coalesce(available, mode)
+
+        modes = df.lazyframe.group_by(group).agg(mode.alias(out))
+        df.lazyframe = df.lazyframe.join(modes, on=group, how="left", maintain_order="left")
         return df
 
 

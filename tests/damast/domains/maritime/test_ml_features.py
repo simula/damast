@@ -12,6 +12,8 @@ from damast.domains.maritime.math.spatial import EARTH_RADIUS_IN_KM, haversine_d
 from damast.domains.maritime.transformers.features import (
     MOTION_FEATURES,
     NAV_STATUS_FEATURES,
+    VESSEL_GROUP_FEATURES,
+    VESSEL_GROUPS,
     KinematicFeatures,
     KinematicsPipeline,
     TrackCoordinates,
@@ -201,3 +203,25 @@ def test_kinematics_do_not_depend_on_the_order_of_duplicated_positions(tmp_path)
     assert results[0]["delta_time"].min() > 0
     for result in results[1:]:
         assert result.equals(results[0])
+
+
+def test_the_vessel_groups_take_each_code_once():
+    codes = [code for group in VESSEL_GROUPS.values() for code in group]
+
+    assert len(codes) == len(set(codes))
+    assert set(range(70, 90)) <= set(VESSEL_GROUPS["cargo"])
+
+
+def test_each_vessel_is_in_one_group_by_its_most_common_ship_type(tmp_path):
+    frame = pl.DataFrame({
+        "mmsi": [1, 1, 1, 2, 2, 3, 4],
+        "ship_type": [80, 80, 30, 0, 36, None, 0],
+    })
+
+    out = KinematicsPipeline.vessel_groups("groups", tmp_path).transform(df=_adf(frame)).collect()
+    group = {mmsi: next(f.removeprefix("ml_vessel_group_") for f in VESSEL_GROUP_FEATURES if row[f] == 1.0)
+             for mmsi, row in zip(out["mmsi"], out.iter_rows(named=True), strict=True)}
+
+    # a tanker is cargo; 36 (sailing) is no group of its own; no or an unavailable type is 'other'
+    assert group == {1: "cargo", 2: "other", 3: "other", 4: "other"}
+    assert out.select(VESSEL_GROUP_FEATURES).sum_horizontal().to_list() == [1.0] * frame.height
