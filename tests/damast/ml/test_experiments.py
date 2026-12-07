@@ -1061,3 +1061,43 @@ def test_a_run_keeps_its_specification_which_runs_it_again(tmp_path):
     assert yaml.safe_load((rerun.parent / DAMAST_EXPERIMENT_SPEC).read_text()) == spec
     evaluation = yaml.safe_load(rerun.read_text())["evaluation"]
     assert evaluation["ConstantPosition-spec"]["windows"] == experiment._evaluation_report["ConstantPosition-spec"]["windows"]
+
+
+def test_a_run_evaluates_its_models_on_other_data_after_the_test(tmp_path):
+    from damast.core.constants import DAMAST_EXPERIMENT_SPEC
+    from damast.domains.maritime.transformers import TrackCoordinates
+    from damast.ml.experiments import DatasetEvaluation
+    from damast.ml.models.baselines import ConstantPosition
+
+    dataset = _temporal_dataset(tmp_path / "test.parquet")
+    other = _temporal_dataset(tmp_path / "other.parquet")
+    pipeline = DataProcessingPipeline(name="tracks", base_dir=tmp_path) \
+        .add("track", TrackCoordinates(), name_mappings={"group": "mmsi", "sort": "date_time_utc"})
+    targets = ["track_east_km", "track_north_km"]
+    task = TemporalForecastTask(
+        label="other", pipeline=pipeline, features=targets, targets=targets,
+        models=[ModelInstanceDescription(ConstantPosition, {"forecast_length": 2})],
+        group_column="mmsi", timestamp_column="date_time_utc",
+        window="10m", sequence_length=5, forecast_horizon="4m", forecast_length=2,
+        max_gap="5m", target_reference="last_input",
+        training_parameters=TrainingParameters(epochs=1, steps_per_epoch=1, validation_steps=1))
+    experiment = Experiment(learning_task=task, input_data=dataset, output_directory=tmp_path / "runs",
+                            batch_size=16, evaluation_steps=None, seed=7, max_evaluation_windows=50,
+                            evaluations=[{"label": "other", "input_data": [str(other)], "exclude_seen": False}])
+
+    report = Path(experiment.run())
+
+    recorded = Experiment.from_file(report)
+    assert recorded.evaluated == {"other": "evaluations/other/evaluation.yaml"}
+    evaluation = yaml.safe_load((report.parent / recorded.evaluated["other"]).read_text())
+    assert evaluation["evaluation"]["ConstantPosition-other"]["windows"] == 50
+    # the specification states the evaluation, not its result
+    spec = yaml.safe_load((report.parent / DAMAST_EXPERIMENT_SPEC).read_text())
+    assert [e["label"] for e in spec["evaluations"]] == ["other"]
+    assert "evaluated" not in spec
+
+    with pytest.raises(ValueError, match="are not unique"):
+        Experiment(learning_task=task, input_data=dataset,
+                   evaluations=[DatasetEvaluation(label="a", input_data=[str(other)])] * 2)
+    with pytest.raises(ValueError, match="must name a directory"):
+        DatasetEvaluation(label="a/b", input_data=[str(other)])

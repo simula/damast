@@ -17,6 +17,7 @@ from typing import Any, ClassVar, NamedTuple
 
 import numpy as np
 import polars as pl
+import pydantic
 import yaml
 
 from damast.core.constants import DAMAST_EXPERIMENT_REPORT, DAMAST_EXPERIMENT_SPEC
@@ -49,6 +50,7 @@ logger: logging.Logger = logging.getLogger(__name__)
 
 __all__ = [
     "ClassificationTask",
+    "DatasetEvaluation",
     "Experiment",
     "ForecastTask",
     "LearningTask",
@@ -405,6 +407,40 @@ class ClassificationTask(LearningTask):
 _WINDOW_TASKS = (TemporalForecastTask, ClassificationTask)
 
 
+class DatasetEvaluation(pydantic.BaseModel):
+    """
+    An evaluation of an experiment's trained models on other data than its test groups - e.g. later days, or another
+    source - which its run does after the test, see :meth:`Experiment.evaluate_experiment`.
+
+    :param label: Name of the data, and of its directory ``evaluations/<label>`` in the run's directory
+    :param input_data: The data, as an input or its description, see :meth:`damast.core.data_input.DataInput.create`
+    :param exclude_seen: Whether to leave out the groups the run trained and validated on
+    :param max_windows: At most this many windows, drawn at random - None for the experiment's
+        ``max_evaluation_windows``
+    """
+
+    model_config = pydantic.ConfigDict(frozen=True)
+
+    label: str
+    input_data: dict[str, Any]
+    exclude_seen: bool = True
+    max_windows: int | None = None
+
+    @pydantic.field_validator("input_data", mode="before")
+    @classmethod
+    def described(cls, value: Any) -> dict[str, Any]:
+        """An input as its description, e.g. a lake selection as the selection - resolved when evaluated."""
+        return DataInput.create(value).describe()
+
+    @pydantic.field_validator("label")
+    @classmethod
+    def a_directory_name(cls, value: str) -> str:
+        if not value or Path(value).name != value:
+            raise ValueError(f"DatasetEvaluation.label: must name a directory, was '{value}'")
+
+        return value
+
+
 class Experiment:
     MARKER_FILE: str = ".damast_experiment"
 
@@ -425,7 +461,11 @@ class Experiment:
         "environment",
         "partitioned",
         "protocol",
+        "evaluated",
     )
+
+    #: The directory of the evaluations of a run on other data, in its directory - see :class:`DatasetEvaluation`
+    EVALUATIONS_DIRNAME: str = "evaluations"
 
     #: Keys of an input's description that do not change the data it reads
     INPUT_VOLATILE_KEYS: ClassVar[tuple[str, ...]] = (
@@ -482,6 +522,8 @@ class Experiment:
                  stage_store: bool = True,
                  protocol: Protocol | list[dict[str, Any]] | None = None,
                  evaluation_groups: list[str] | None = None,
+                 evaluations: list[DatasetEvaluation | dict[str, Any]] | None = None,
+                 evaluated: dict[str, str] | None = None,
                  ):
         """
         :param learning_task:  A description of the machine-learning model setup
@@ -521,7 +563,12 @@ class Experiment:
         :param evaluation_groups: Features of the task forming a one-hot group, e.g. a vessel's type - the
             evaluation on fixed windows then also gives each group's metrics (and skill), by the group of a
             window's last input step, see :meth:`evaluate_on_windows`
-        :raise ValueError: If partitions is a number less than 1, or an evaluation group is not a feature
+        :param evaluations: Evaluations of the trained models on other data, done by a run after the test - see
+            :class:`DatasetEvaluation`; a window task only
+        :param evaluated: Per evaluation of an earlier run the path of its ``evaluation.yaml``, relative to the run's
+            directory, as its report recorded it - replaced by :meth:`run`
+        :raise ValueError: If partitions is a number less than 1, an evaluation group is not a feature, two
+            evaluations have the same label, or there are evaluations of a task that is not a window task
         """
         if isinstance(learning_task, LearningTask):
             self.learning_task = learning_task
@@ -568,6 +615,19 @@ class Experiment:
 
         self.stage_store = stage_store
         self.protocol = Protocol.create(protocol)
+
+        self.evaluations = [DatasetEvaluation.model_validate(e) if isinstance(e, dict) else e
+                            for e in evaluations or []]
+        labels = [e.label for e in self.evaluations]
+        if len(set(labels)) != len(labels):
+            raise ValueError(f"{self.__class__.__name__}.__init__: the labels of the evaluations {labels} are not"
+                             f" unique")
+
+        if self.evaluations and not isinstance(self.learning_task, _WINDOW_TASKS):
+            raise ValueError(f"{self.__class__.__name__}.__init__: evaluations on other data need a window task, not"
+                             f" {self.learning_task.__class__.__name__}")
+
+        self.evaluated = dict(evaluated or {})
 
     @classmethod
     def from_file(cls,
@@ -1496,7 +1556,7 @@ class Experiment:
                                       f" not for {task.__class__.__name__}")
         cls.seed_everything(seed)
 
-        output_dir = Path(output_dir) if output_dir is not None else Path(run_dir) / "evaluations" / dataset_label
+        output_dir = Path(output_dir) if output_dir is not None else Path(run_dir) / cls.EVALUATIONS_DIRNAME / dataset_label
         output_dir.mkdir(parents=True, exist_ok=True)
         task.pipeline.base_dir = output_dir
 
@@ -1621,8 +1681,35 @@ class Experiment:
         else:
             filename = report_filename
 
+        self.evaluated = {}
         self.save(filename=filename)
+
+        # from the report, which the evaluations read
+        if self.evaluations:
+            self.evaluated = self._evaluate_datasets(experiment_dir)
+            self.save(filename=filename)
+
         return filename
+
+    def _evaluate_datasets(self, experiment_dir: Path) -> dict[str, str]:
+        """
+        Evaluate the run's models on the data of each of :attr:`evaluations`.
+
+        :return: Per evaluation the path of its ``evaluation.yaml``, relative to the run's directory
+        """
+        evaluated = {}
+        for evaluation in self.evaluations:
+            logger.info(f"{self.__class__.__name__}.run: evaluation '{evaluation.label}'")
+            path = self.evaluate_experiment(experiment_dir,
+                                            evaluation.input_data,
+                                            dataset_label=evaluation.label,
+                                            exclude_seen=evaluation.exclude_seen,
+                                            max_windows=evaluation.max_windows or self.max_evaluation_windows,
+                                            seed=self.seed,
+                                            output_dir=experiment_dir / self.EVALUATIONS_DIRNAME / evaluation.label)
+            evaluated[evaluation.label] = str(Path(path).relative_to(experiment_dir))
+
+        return evaluated
 
     @classmethod
     def seed_everything(cls, seed: int | None) -> None:
@@ -1695,3 +1782,5 @@ class Experiment:
         yield "stage_store", self.stage_store
         yield "protocol", self.protocol.to_list()
         yield "evaluation_groups", self.evaluation_groups
+        yield "evaluations", [e.model_dump(mode="json") for e in self.evaluations]
+        yield "evaluated", self.evaluated
