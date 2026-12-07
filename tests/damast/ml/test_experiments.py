@@ -774,6 +774,13 @@ def test_training_parameters_clip_the_gradient_norm(tmp_path):
     assert TrainingParameters().clipnorm is None
 
 
+def test_training_parameters_stop_early_and_keep_the_learning_rate_by_default():
+    parameters = TrainingParameters()
+
+    assert (parameters.patience, parameters.min_delta, parameters.reduce_lr_patience) == (10, 0.0, None)
+    assert TrainingParameters(**{**parameters._asdict(), "reduce_lr_patience": 2}).reduce_lr_patience == 2
+
+
 class GaussianStepBaseline(Baseline):
     """A forecast of a mean and log-variance for each of ``forecast_length`` steps of all targets."""
 

@@ -70,6 +70,14 @@ class TrainingParameters(NamedTuple):
     metrics: list[str] | None = None
     #: Largest norm of each gradient, which the optimizer clips it to - None for no clipping
     clipnorm: float | None = None
+    #: Epochs without an improvement of the validation loss, after which the training stops
+    patience: int = 10
+    #: Smallest change of the validation loss that counts as an improvement
+    min_delta: float = 0.0
+    #: Epochs without an improvement, after which the learning rate is reduced - None to keep it
+    reduce_lr_patience: int | None = None
+    #: Factor the learning rate is reduced by
+    reduce_lr_factor: float = 0.5
 
 
 class LearningTask:
@@ -1207,7 +1215,11 @@ class Experiment:
                     validation_data=validate_generator,
                     epochs=parameters.epochs,
                     steps_per_epoch=parameters.steps_per_epoch,
-                    validation_steps=parameters.validation_steps)
+                    validation_steps=parameters.validation_steps,
+                    patience=parameters.patience,
+                    min_delta=parameters.min_delta,
+                    reduce_lr_patience=parameters.reduce_lr_patience,
+                    reduce_lr_factor=parameters.reduce_lr_factor)
         model.save()
         return model
 

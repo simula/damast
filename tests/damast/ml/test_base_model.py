@@ -114,3 +114,37 @@ def test_the_training_history_is_written_after_every_epoch(tmp_path):
     model.load_best_weights()
     model.train(batches(), batches(), epochs=3, initial_epoch=2, steps_per_epoch=2, validation_steps=1)
     assert pl.read_csv(history_file)["epoch"].to_list() == [0, 1, 2]
+
+
+def test_a_training_without_improvement_reduces_the_learning_rate_and_stops_early(tmp_path):
+    import numpy as np
+    import polars as pl
+
+    from damast.ml.models.base import HISTORY_FILENAME
+
+    class SmallModel(BaseModel):
+        input_specs = {"a": {"length": 1}}
+        output_specs = {"a": {"length": 1}}
+
+        def _init_model(self):
+            inputs = keras.Input(shape=(5, 1))
+            self.model = keras.Model(inputs, keras.layers.Dense(1)(keras.layers.Flatten()(inputs)))
+
+    def batches():
+        rng = np.random.default_rng(0)
+        while True:
+            yield rng.random((4, 5, 1), dtype=np.float32), rng.random((4, 1), dtype=np.float32)
+
+    model = SmallModel(name="small", features=["a"], targets=["a"], output_dir=tmp_path)
+    model.build(optimizer=keras.optimizers.SGD(learning_rate=1e-3))
+
+    # no change of the loss is large enough to count as an improvement
+    model.train(batches(), batches(), epochs=10, steps_per_epoch=2, validation_steps=1,
+                patience=2, min_delta=1e3, reduce_lr_patience=1, reduce_lr_factor=0.5)
+
+    # the first epoch sets the best loss, the next two do not improve it
+    history = pl.read_csv(model.model_dir / HISTORY_FILENAME)
+    assert history["epoch"].to_list() == [0, 1, 2]
+    # the rate each epoch trained with: halved after every epoch without an improvement
+    assert history["learning_rate"].to_list() == pytest.approx([1e-3, 1e-3, 5e-4])
+    assert float(keras.ops.convert_to_numpy(model.model.optimizer.learning_rate)) == pytest.approx(2.5e-4)

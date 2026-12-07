@@ -251,7 +251,27 @@ class BaseModel(ABC):
               epochs: int = 1,
               initial_epoch: int = 0,
               save_history: bool = True,
+              patience: int = 10,
+              min_delta: float = 0.0,
+              reduce_lr_patience: int | None = None,
+              reduce_lr_factor: float = 0.5,
               **kwargs) -> None:
+        """
+        Train the model, keeping the weights of its best epoch.
+
+        :param training_data: The training data
+        :param validation_data: The validation data
+        :param monitor: The quantity that decides the best epoch, early stopping and the learning rate
+        :param mode: Whether ``monitor`` is best at its ``min`` or ``max``
+        :param epochs: The most epochs to train
+        :param initial_epoch: The epoch to start from
+        :param save_history: Whether to write the history of the training after every epoch
+        :param patience: Epochs without an improvement of ``monitor``, after which the training stops
+        :param min_delta: Smallest change of ``monitor`` that counts as an improvement
+        :param reduce_lr_patience: Epochs without an improvement, after which the learning rate is multiplied by
+            ``reduce_lr_factor`` - None to keep the learning rate
+        :param reduce_lr_factor: Factor the learning rate is reduced by
+        """
         try:
             callbacks = []
             # check https://keras.io/api/callbacks/ for available callbacks
@@ -271,12 +291,23 @@ class BaseModel(ABC):
                 save_best_only=True)
             callbacks.append(model_checkpoint_cb)
 
+            # before the history: it adds the learning rate to the epoch's logs
+            if reduce_lr_patience is not None:
+                callbacks.append(keras.callbacks.ReduceLROnPlateau(monitor=monitor,
+                                                                   mode=mode,
+                                                                   patience=reduce_lr_patience,
+                                                                   min_delta=min_delta,
+                                                                   factor=reduce_lr_factor))
+
             if save_history:
                 # written after every epoch, so that a running training can be followed and compared
                 callbacks.append(keras.callbacks.CSVLogger(str(self.model_dir / HISTORY_FILENAME),
                                                            append=initial_epoch > 0))
 
-            early_stopping_cb = keras.callbacks.EarlyStopping(patience=10,
+            early_stopping_cb = keras.callbacks.EarlyStopping(monitor=monitor,
+                                                              mode=mode,
+                                                              patience=patience,
+                                                              min_delta=min_delta,
                                                               restore_best_weights=True)
             callbacks.append(early_stopping_cb)
 
