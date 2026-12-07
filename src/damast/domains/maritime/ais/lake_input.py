@@ -11,6 +11,10 @@ Either records each file's checksum, the lake's mapping digest and each source's
 provider and licence). An experiment stores that description in its report; reading it again first checks that
 the mapping and the files are unchanged.
 
+``from_lake(..., resolve=False)`` gives the selection only - the lake, sources, days and filter - which takes its
+files when it is first read (:meth:`AISLakeInput.resolve`): what an experiment's specification states, while its
+report records the files the run read.
+
 Example::
 
     lake = AISDataLake("/data/ais")
@@ -48,11 +52,13 @@ class AISLakeInput(DataInput):
     The vessels a selection picks from an `AISDataLake`, in the canonical schema with a ``source`` column,
     sorted by MMSI and time - coded columns reported as text decoded to their codes (`AISDecoder.with_codes`).
 
-    Built by :meth:`from_lake` or :meth:`from_selection`; the arguments are those a report recorded.
+    Built by :meth:`from_lake` or :meth:`from_selection`; the arguments are those a report recorded - or, without
+    ``files``, those of a selection to resolve (:meth:`resolve`).
 
     :param lake: Base directory of the lake
     :param selection: The selection, as the `VesselSelection` or its fields
-    :param files: The files to read, with their checksums
+    :param files: The files to read, with their checksums - None to take them from the lake when first read, see
+        :meth:`resolve`
     :param mmsis: Per file (its path relative to the lake) the vessels to read from it - a file not listed
         is read in full
     :param columns: The canonical columns to read, all mapped ones if None
@@ -67,6 +73,15 @@ class AISLakeInput(DataInput):
         does not cover, or that changed since, to verify them; None to read every file
     """
 
+    #: Fields of a selection only an index can resolve - see :meth:`from_selection`
+    INDEX_FIELDS: ClassVar[tuple[str, ...]] = (
+        "bbox",
+        "search",
+        "ship_types",
+        "nav_statuses",
+        "min_sources",
+    )
+
     #: Name of the checksum cache :meth:`from_selection` keeps next to the index
     CHECKSUM_CACHE_FILENAME: ClassVar[str] = "checksums.parquet"
 
@@ -80,7 +95,7 @@ class AISLakeInput(DataInput):
 
     lake: Path
     selection: VesselSelection
-    checksums: list[LakeFileChecksum]
+    checksums: list[LakeFileChecksum] | None
     mmsis: dict[str, list[int]]
     columns: list[str] | None
     where: str | None
@@ -93,7 +108,7 @@ class AISLakeInput(DataInput):
     def __init__(self,
                  lake: str | Path,
                  selection: VesselSelection | dict[str, Any],
-                 files: list[LakeFileChecksum | dict[str, Any]],
+                 files: list[LakeFileChecksum | dict[str, Any]] | None = None,
                  mmsis: dict[str, list[int]] | None = None,
                  columns: list[str] | None = None,
                  where: str | None = None,
@@ -104,7 +119,7 @@ class AISLakeInput(DataInput):
                  cache_file: str | Path | None = None):
         self.lake = Path(lake)
         self.selection = VesselSelection.model_validate(selection)
-        self.checksums = [LakeFileChecksum.model_validate(f) for f in files]
+        self.checksums = None if files is None else [LakeFileChecksum.model_validate(f) for f in files]
         self.mmsis = {path: list(values) for path, values in (mmsis or {}).items()}
         self.columns = None if columns is None else list(columns)
         self.where = where
@@ -127,7 +142,8 @@ class AISLakeInput(DataInput):
                   where: str | None = None,
                   columns: list[str] | None = None,
                   cache_file: Path | str | None = None,
-                  verify: bool = True) -> AISLakeInput:
+                  verify: bool = True,
+                  resolve: bool = True) -> AISLakeInput:
         """
         The input of sources and days of a lake - without an index: the files come from the lake's directories,
         the vessels and the filter are applied when the data is read.
@@ -141,35 +157,65 @@ class AISLakeInput(DataInput):
         :param columns: The canonical columns to read, all mapped ones if None
         :param cache_file: Cache of the checksums - to record them and later to verify them; none if None
         :param verify: See :class:`AISLakeInput`
+        :param resolve: Whether to take the files and their checksums now - otherwise when first read, see
+            :meth:`resolve`
         :return: The input
         :raise ValueError: If no file is in the sources and days
         """
-
-        logger.info(f"AISLakeInput.from_lake: {lake=} {sources=} {date_from=} {date_to=}")
         selection = VesselSelection(sources=None if sources is None else tuple(sorted(sources)),
                                     mmsis=None if mmsis is None else tuple(sorted(mmsis)),
                                     date_from=date_from,
                                     date_to=date_to)
+        data_input = cls(lake=lake.base_dir,
+                         selection=selection,
+                         columns=columns,
+                         where=where,
+                         verify=verify,
+                         cache_file=cache_file)
 
-        files = [file for _, _, file in lake.matching_files(date_from, date_to, sources=selection.sources)]
+        return data_input.resolve() if resolve else data_input
+
+    @property
+    def resolved(self) -> bool:
+        """Whether the files to read are known - otherwise :meth:`resolve` takes them from the lake."""
+        return self.checksums is not None
+
+    def resolve(self) -> AISLakeInput:
+        """
+        Take the files of the selection's sources and days from the lake, with their checksums, the lake's mapping
+        digest and the sources' annotations - unless they are known.
+
+        :return: This input
+        :raise ValueError: If the selection needs an index (:attr:`INDEX_FIELDS`), or no file is in its sources
+            and days
+        """
+        if self.resolved:
+            return self
+
+        needs_index = [name for name in self.INDEX_FIELDS
+                       if getattr(self.selection, name) != VesselSelection.model_fields[name].default]
+        if needs_index:
+            raise ValueError(f"{self.__class__.__name__}.resolve: the selection's {needs_index} need an index - see"
+                             f" AISLakeInput.from_selection")
+
+        lake = AISDataLake(self.lake)
+        selection = self.selection
+        logger.info(f"{self.__class__.__name__}.resolve: {self.lake} sources={selection.sources}"
+                    f" date_from={selection.date_from} date_to={selection.date_to}")
+
+        files = [file for _, _, file in lake.matching_files(selection.date_from, selection.date_to,
+                                                            sources=selection.sources)]
         if not files:
-            raise ValueError(f"{cls.__name__}.from_lake: no file of {list(selection.sources or lake.sources)}"
-                             f" from {date_from} to {date_to} in {lake.base_dir}")
+            raise ValueError(f"{self.__class__.__name__}.resolve: no file of {list(selection.sources or lake.sources)}"
+                             f" from {selection.date_from} to {selection.date_to} in {lake.base_dir}")
 
-        logger.info(f"AISLakeInput.from_lake: {len(files)} matching files")
+        logger.info(f"{self.__class__.__name__}.resolve: {len(files)} matching files")
 
-        checksums = lake.checksums(files, cache_file=cache_file)
-        source_annotations = cls.source_annotations(lake, files, checksums)
+        self.checksums = lake.checksums(files, cache_file=self.cache_file)
+        self.annotations = self.source_annotations(lake, files, self.checksums)
+        self.mapping_digest = lake.mapping_digest
 
-        return cls(lake=lake.base_dir,
-                   selection=selection,
-                   files=checksums,
-                   columns=columns,
-                   where=where,
-                   mapping_digest=lake.mapping_digest,
-                   annotations=source_annotations,
-                   verify=verify,
-                   cache_file=cache_file)
+        return self
 
     @classmethod
     def source_annotations(cls,
@@ -236,12 +282,20 @@ class AISLakeInput(DataInput):
 
     @property
     def files(self) -> list[Path]:
+        """
+        The files to read.
+
+        :raise RuntimeError: If they are not resolved yet, see :meth:`resolve`
+        """
+        if not self.resolved:
+            raise RuntimeError(f"{self.__class__.__name__}.files: not resolved yet - see resolve()")
+
         return [self.lake / c.path for c in self.checksums]
 
     def load(self) -> AnnotatedDataFrame:
         """
         The selected vessels, and of them the rows :attr:`where` keeps - after checking that the mapping and the
-        files are unchanged.
+        files are unchanged, or taking the files from the lake if they are not known yet (:meth:`resolve`).
 
         :return: The data, with metadata of its columns' types and :attr:`UNITS` only - computing value
             ranges would read the whole selection once more
@@ -249,18 +303,23 @@ class AISLakeInput(DataInput):
         """
         lake = AISDataLake(self.lake)
 
-        mapping_changed = lake.mapping_digest != self.mapping_digest
-        if mapping_changed and self.verify:
-            raise ValueError(f"{self.__class__.__name__}: the mapping file of {self.lake} changed since the files"
-                             f" were recorded - pass verify=False to read them anyway")
+        if not self.resolved:
+            # the checksums are taken now - there is nothing recorded to check them against
+            self.resolve()
+            self.mismatches = []
+        else:
+            mapping_changed = lake.mapping_digest != self.mapping_digest
+            if mapping_changed and self.verify:
+                raise ValueError(f"{self.__class__.__name__}: the mapping file of {self.lake} changed since the"
+                                 f" files were recorded - pass verify=False to read them anyway")
 
-        self.mismatches = FileInput.check(self.checksums,
-                                          verify=self.verify,
-                                          owner=self,
-                                          base_dir=self.lake,
-                                          cache_file=self.cache_file)
-        if mapping_changed:
-            self.mismatches.insert(0, f"{AISDataLake.SOURCE_MAPPING_FILENAME}: changed")
+            self.mismatches = FileInput.check(self.checksums,
+                                              verify=self.verify,
+                                              owner=self,
+                                              base_dir=self.lake,
+                                              cache_file=self.cache_file)
+            if mapping_changed:
+                self.mismatches.insert(0, f"{AISDataLake.SOURCE_MAPPING_FILENAME}: changed")
 
         frames = []
         for checksum in self.checksums:
@@ -288,6 +347,20 @@ class AISLakeInput(DataInput):
         return AnnotatedDataFrame(lazyframe, metadata=metadata)
 
     def to_dict(self) -> dict[str, Any]:
+        """
+        The arguments of this input: those of the selection only, if it is not resolved - otherwise also the files
+        with their checksums, and what else a report records.
+        """
+        if not self.resolved:
+            return {
+                "lake": str(self.lake),
+                "selection": self.selection.model_dump(mode="json", exclude_defaults=True),
+                "columns": self.columns,
+                "where": self.where,
+                "verify": self.verify,
+                "cache_file": None if self.cache_file is None else str(self.cache_file),
+            }
+
         data = {
             "lake": str(self.lake),
             "selection": self.selection.model_dump(mode="json"),

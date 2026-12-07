@@ -597,3 +597,64 @@ def test_a_run_is_verified_by_a_full_rerun(tmp_path, sim_index, committed_damast
     report.write_text(yaml.dump(recorded))
     statuses = {c.stage: c.status for c in Experiment.verify(report, output_directory=tmp_path / "verify")}
     assert statuses == {"input": Protocol.SAME, "features": Protocol.DIFFERS, "split": Protocol.SAME}
+
+
+def test_a_lake_selection_takes_its_files_when_first_read(lake_dir, tmp_path):
+    lake = AISDataLake(lake_dir)
+    resolved = AISLakeInput.from_lake(lake, sources=["aisdk"], date_from=dt.date(2026, 6, 2), where="mmsi <> 222")
+
+    selection = AISLakeInput.from_lake(lake, sources=["aisdk"], date_from=dt.date(2026, 6, 2), where="mmsi <> 222",
+                                       resolve=False)
+
+    assert not selection.resolved
+    # the selection only, as stated
+    description = selection.describe()
+    assert "files" not in description
+    assert description["selection"] == {"sources": ["aisdk"], "date_from": "2026-06-02"}
+    assert DataInput.create(description).to_dict() == selection.to_dict()
+    with pytest.raises(RuntimeError, match="not resolved yet"):
+        selection.files
+
+    assert selection.load().collect().equals(resolved.load().collect())
+    assert selection.resolved
+    assert selection.describe() == resolved.describe()
+
+
+def test_a_lake_selection_by_an_attribute_of_a_vessel_needs_an_index(lake_dir):
+    selection = AISLakeInput(lake=lake_dir, selection=VesselSelection(ship_types=(70,)))
+
+    with pytest.raises(ValueError, match=r"\['ship_types'\] need an index"):
+        selection.load()
+
+
+def test_an_experiments_specification_states_the_selection_its_report_the_files(tmp_path):
+    from damast.core.constants import DAMAST_EXPERIMENT_SPEC
+    from damast.domains.maritime.transformers import TrackCoordinates
+    from damast.ml.experiments import Experiment, TemporalForecastTask, TrainingParameters
+    from damast.ml.models.base import ModelInstanceDescription
+    from damast.ml.models.baselines import ConstantPosition
+
+    lake = AISDataLake(_moving_vessels_lake(tmp_path / "lake"))
+    pipeline = DataProcessingPipeline(name="tracks", base_dir=tmp_path).add(
+        "track", TrackCoordinates(),
+        name_mappings={"group": "mmsi", "sort": "timestamp", "lat": "latitude", "lon": "longitude"})
+    targets = ["track_east_km", "track_north_km"]
+    task = TemporalForecastTask(
+        label="lake", pipeline=pipeline, features=targets, targets=targets,
+        models=[ModelInstanceDescription(ConstantPosition, {"forecast_length": 2})],
+        group_column="mmsi", timestamp_column="timestamp",
+        window="10m", sequence_length=5, forecast_horizon="4m", forecast_length=2,
+        max_gap="5m", target_reference="last_input",
+        training_parameters=TrainingParameters(epochs=1, steps_per_epoch=1, validation_steps=1))
+    experiment = Experiment(learning_task=task, input_data=AISLakeInput.from_lake(lake, sources=["sim"], resolve=False),
+                            output_directory=tmp_path / "runs", batch_size=4, evaluation_steps=None, seed=7)
+
+    report = Path(experiment.run())
+
+    spec = Experiment.from_file(report.parent / DAMAST_EXPERIMENT_SPEC)
+    assert not spec.input_data.resolved
+    recorded = Experiment.from_file(report).input_data
+    assert [c.path for c in recorded.checksums] == ["source=sim/date=2026-06-01/sim-2026-06-01.parquet"]
+
+    # the specification runs again, taking the files anew
+    assert Path(spec.run()).parent != report.parent

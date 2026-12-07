@@ -1559,6 +1559,9 @@ class Experiment:
         logger.setLevel(logging_level)
         self.seed_everything(self.seed)
 
+        # as given: loading the input may resolve it, e.g. a lake selection to its files - which the report records
+        spec = self.spec()
+
         # Load data and validate it by loading it into the annotated dataframe
         # We remove values that are outside the Min/Max value defined in the specification
         adf = self.input_data.load()
@@ -1595,7 +1598,8 @@ class Experiment:
         experiment_dir = self.create_experiment_directory(base_dir=self.output_directory,
                                                           label=self.label)
         # what the run runs, before it runs - also of a run that fails
-        self.save(filename=experiment_dir / DAMAST_EXPERIMENT_SPEC, spec_only=True)
+        with open(experiment_dir / DAMAST_EXPERIMENT_SPEC, "w") as f:
+            yaml.dump(spec, f)
 
         features = self.features_stage(adf, run_dir=experiment_dir, input_key=input_stage.key)
         train_group, test_group, validate_group = self._split_groups(features, experiment_dir)

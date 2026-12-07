@@ -1047,8 +1047,13 @@ def test_a_run_keeps_its_specification_which_runs_it_again(tmp_path):
     spec_file = report.parent / DAMAST_EXPERIMENT_SPEC
     spec = yaml.safe_load(spec_file.read_text())
     assert not set(Experiment.RECORD_KEYS) & set(spec)
-    # the report holds the specification, and what the run recorded
-    assert Experiment.from_file(report).spec() == Experiment.from_file(spec_file).spec() == experiment.spec()
+    assert Experiment.from_file(spec_file).spec() == spec
+    # the report holds the specification, and what the run recorded - e.g. the checksums of the input
+    recorded = Experiment.from_file(report).spec()
+    assert {key: value for key, value in recorded.items() if key != "input_data"} == \
+        {key: value for key, value in spec.items() if key != "input_data"}
+    assert spec["input_data"]["checksums"] is None
+    assert recorded["input_data"]["checksums"]
 
     rerun = Path(Experiment.from_file(spec_file).run())
 
