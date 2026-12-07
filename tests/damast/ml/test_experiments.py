@@ -5,6 +5,8 @@ import os
 from collections import OrderedDict
 from pathlib import Path
 
+import yaml
+
 import polars as pl
 import pytest
 
@@ -1005,3 +1007,38 @@ def test_materialize_writes_the_task_columns_once_with_the_run_statistics(tmp_pa
 
     with pytest.raises(ValueError, match="has no \\['unknown'\\]"):
         Experiment.materialize(pipeline.transform(adf), columns=["unknown"], filename=filename)
+
+
+def test_a_run_keeps_its_specification_which_runs_it_again(tmp_path):
+    from damast.core.constants import DAMAST_EXPERIMENT_SPEC
+    from damast.domains.maritime.transformers import TrackCoordinates
+    from damast.ml.models.baselines import ConstantPosition
+
+    dataset = _temporal_dataset(tmp_path / "test.parquet")
+    pipeline = DataProcessingPipeline(name="tracks", base_dir=tmp_path) \
+        .add("track", TrackCoordinates(), name_mappings={"group": "mmsi", "sort": "date_time_utc"})
+    targets = ["track_east_km", "track_north_km"]
+    task = TemporalForecastTask(
+        label="spec", pipeline=pipeline, features=targets, targets=targets,
+        models=[ModelInstanceDescription(ConstantPosition, {"forecast_length": 2})],
+        group_column="mmsi", timestamp_column="date_time_utc",
+        window="10m", sequence_length=5, forecast_horizon="4m", forecast_length=2,
+        max_gap="5m", target_reference="last_input",
+        training_parameters=TrainingParameters(epochs=1, steps_per_epoch=1, validation_steps=1))
+    experiment = Experiment(learning_task=task, input_data=dataset, output_directory=tmp_path / "runs",
+                            batch_size=16, evaluation_steps=None, seed=7, max_evaluation_windows=100)
+
+    report = Path(experiment.run())
+
+    spec_file = report.parent / DAMAST_EXPERIMENT_SPEC
+    spec = yaml.safe_load(spec_file.read_text())
+    assert not set(Experiment.RECORD_KEYS) & set(spec)
+    # the report holds the specification, and what the run recorded
+    assert Experiment.from_file(report).spec() == Experiment.from_file(spec_file).spec() == experiment.spec()
+
+    rerun = Path(Experiment.from_file(spec_file).run())
+
+    assert rerun.parent != report.parent
+    assert yaml.safe_load((rerun.parent / DAMAST_EXPERIMENT_SPEC).read_text()) == spec
+    evaluation = yaml.safe_load(rerun.read_text())["evaluation"]
+    assert evaluation["ConstantPosition-spec"]["windows"] == experiment._evaluation_report["ConstantPosition-spec"]["windows"]

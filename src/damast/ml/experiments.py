@@ -19,7 +19,7 @@ import numpy as np
 import polars as pl
 import yaml
 
-from damast.core.constants import DAMAST_EXPERIMENT_REPORT
+from damast.core.constants import DAMAST_EXPERIMENT_REPORT, DAMAST_EXPERIMENT_SPEC
 from damast.core.data_input import DataInput
 from damast.core.dataframe import AnnotatedDataFrame
 from damast.core.dataprocessing import DAMAST_STATS_SUFFIX, VAEX_STATE_SUFFIX, DataProcessingPipeline
@@ -418,6 +418,15 @@ class Experiment:
     #: The split of a run's groups into train, test and validate, in its directory
     GROUPS_FILENAME: str = "groups.parquet"
 
+    #: Entries of a report which a run records - what happened and came out - rather than what to run
+    RECORD_KEYS: ClassVar[tuple[str, ...]] = (
+        "timestamp",
+        "evaluation",
+        "environment",
+        "partitioned",
+        "protocol",
+    )
+
     #: Keys of an input's description that do not change the data it reads
     INPUT_VOLATILE_KEYS: ClassVar[tuple[str, ...]] = (
         "verify",
@@ -571,15 +580,28 @@ class Experiment:
             data = yaml.load(f, Loader=yaml.SafeLoader)
             return cls(**data)
 
+    def spec(self) -> dict[str, Any]:
+        """
+        The specification of the experiment: what to run, without what a run recorded (:attr:`RECORD_KEYS`).
+
+        :meth:`from_file` reads it as it reads a report, so that ``Experiment.from_file(spec).run()`` runs it.
+
+        :return: The experiment's description, without the entries of a run
+        """
+        return {key: value for key, value in dict(self).items() if key not in self.RECORD_KEYS}
+
     def save(self,
-             filename: str | Path):
+             filename: str | Path,
+             spec_only: bool = False):
         """
         Save the experiment as yaml.
 
         :param filename: Name of the file
+        :param spec_only: Whether to save only the specification (:meth:`spec`) - otherwise the report, which
+            also holds what a run recorded
         """
         with open(filename, "w") as f:
-            yaml.dump(dict(self), f)
+            yaml.dump(self.spec() if spec_only else dict(self), f)
 
     @classmethod
     def create_experiment_directory(cls,
@@ -1521,8 +1543,9 @@ class Experiment:
         """
         Run the experiment and return evaluation data.
 
-        The data will also be written into a report file into the current experiment folder unless
-        specified otherwise.
+        The run's directory holds the specification it ran (:data:`damast.core.constants.DAMAST_EXPERIMENT_SPEC`,
+        see :meth:`spec`) - written first - and the report, which adds what the run recorded and its evaluation,
+        unless specified otherwise.
 
         :param logging_level: The logging level that should be applied when running this experiment
         :param report_filename: The report will be written into the experiment folder as experiment dictionary including
@@ -1568,6 +1591,9 @@ class Experiment:
 
         experiment_dir = self.create_experiment_directory(base_dir=self.output_directory,
                                                           label=self.label)
+        # what the run runs, before it runs - also of a run that fails
+        self.save(filename=experiment_dir / DAMAST_EXPERIMENT_SPEC, spec_only=True)
+
         features = self.features_stage(adf, run_dir=experiment_dir, input_key=input_stage.key)
         train_group, test_group, validate_group = self._split_groups(features, experiment_dir)
 
