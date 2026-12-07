@@ -1397,6 +1397,9 @@ class Experiment:
                                                           y_pred[mask],
                                                           None if log_variance is None else log_variance[mask])
 
+            if not in_group:
+                continue
+
             self._add_skill(in_group, is_forecast)
             for name, result in in_group.items():
                 grouped[name][feature] = result

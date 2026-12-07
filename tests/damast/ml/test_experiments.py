@@ -7,6 +7,7 @@ from pathlib import Path
 
 import yaml
 
+import numpy as np
 import polars as pl
 import pytest
 
@@ -765,6 +766,19 @@ def test_the_evaluation_on_fixed_windows_is_broken_down_by_a_one_hot_group(tmp_p
 
     for g in groups:
         assert experiment._evaluation_report["ConstantPosition-reference"]["groups"][g]["skill"]["ade"] == 0.0
+
+    # a group without windows - e.g. in a small sample - is left out, also for the skill
+    rng = np.random.default_rng(0)
+    y_true = rng.random((6, forecast_length, len(targets)))
+    last_inputs = np.zeros((6, len(task.features)))
+    last_inputs[:, task.features.index("parity_even")] = 1.0
+    evaluated = {name: (y_true, y_true + 0.1, None, last_inputs)
+                 for name in ["ConstantPosition-reference", "ConstantVelocity-reference"]}
+    by_group = experiment.group_results(evaluated, is_forecast=True)
+    assert {name: list(result) for name, result in by_group.items()} == {
+        "ConstantPosition-reference": ["parity_even"],
+        "ConstantVelocity-reference": ["parity_even"],
+    }
 
     with pytest.raises(ValueError, match="evaluation groups \\['unknown'\\] are not features"):
         Experiment(learning_task=task, input_data=dataset, evaluation_groups=["unknown"])
