@@ -350,7 +350,7 @@ class AISDataLake:
         """
         files = [Path(f) for f in files]
         located = [self._locate(file) for file in files]
-        checksums = Checksums.compute(files, base_dir=self.base_dir, cache_file=cache_file)
+        checksums = Checksums(base_dir=self.base_dir, cache_file=cache_file).compute(files)
 
         return [LakeFileChecksum(source=source, day=day, **checksum.model_dump())
                 for (source, day), checksum in zip(located, checksums, strict=True)]
@@ -363,7 +363,7 @@ class AISDataLake:
             and modification time) with the recorded SHA-256 is not read again
         :return: A message per file that is missing, or whose size or content changed - empty if all match
         """
-        return Checksums.verify(checksums, base_dir=self.base_dir, cache_file=cache_file)
+        return Checksums(base_dir=self.base_dir, cache_file=cache_file).verify(checksums)
 
     def _locate(self, file: Path) -> tuple[str, dt.date]:
         """The source and day of a file of this lake, from its ``source=<name>/[year=<year>/]date=<day>``

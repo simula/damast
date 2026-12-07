@@ -24,7 +24,7 @@ def files(tmp_path):
 
 
 def test_checksums_are_the_sha256_of_the_files(files, tmp_path):
-    checksums = Checksums.compute(files, base_dir=tmp_path)
+    checksums = Checksums(base_dir=tmp_path).compute(files)
 
     assert [c.path for c in checksums] == ["part-0.parquet", "part-1.parquet"]
     assert checksums[0].sha256 == hashlib.sha256(files[0].read_bytes()).hexdigest()
@@ -33,17 +33,17 @@ def test_checksums_are_the_sha256_of_the_files(files, tmp_path):
 
 def test_a_cached_file_is_not_hashed_again_until_it_changes(files, tmp_path, monkeypatch):
     cache = tmp_path / "cache" / "checksums.parquet"
-    first = Checksums.compute(files, cache_file=cache)
+    first = Checksums(cache_file=cache).compute(files)
 
     hashed = []
     original = Checksums.sha256.__func__
     monkeypatch.setattr(Checksums, "sha256", classmethod(lambda cls, path: hashed.append(path) or original(cls, path)))
 
-    assert Checksums.compute(files, cache_file=cache) == first
+    assert Checksums(cache_file=cache).compute(files) == first
     assert hashed == []
 
     pl.DataFrame({"mmsi": [9]}).write_parquet(files[1])
-    changed = Checksums.compute(files, cache_file=cache)
+    changed = Checksums(cache_file=cache).compute(files)
 
     assert hashed == [files[1]]
     assert changed[0] == first[0]
@@ -51,13 +51,13 @@ def test_a_cached_file_is_not_hashed_again_until_it_changes(files, tmp_path, mon
 
 
 def test_verify_names_the_changed_and_the_missing_files(files, tmp_path):
-    checksums = Checksums.compute(files, base_dir=tmp_path)
-    assert Checksums.verify(checksums, base_dir=tmp_path) == []
+    checksums = Checksums(base_dir=tmp_path).compute(files)
+    assert Checksums(base_dir=tmp_path).verify(checksums) == []
 
     pl.DataFrame({"mmsi": [9]}).write_parquet(files[0])
     files[1].unlink()
 
-    mismatches = Checksums.verify(checksums, base_dir=tmp_path)
+    mismatches = Checksums(base_dir=tmp_path).verify(checksums)
 
     assert len(mismatches) == 2
     assert mismatches[0].startswith("part-0.parquet:")
@@ -74,43 +74,43 @@ def _count_hashing(monkeypatch) -> list:
 
 def test_verify_reads_only_the_files_the_cache_does_not_cover(files, tmp_path, monkeypatch):
     cache = tmp_path / "cache" / "checksums.parquet"
-    checksums = Checksums.compute(files, base_dir=tmp_path, cache_file=cache)
+    checksums = Checksums(base_dir=tmp_path, cache_file=cache).compute(files)
     hashed = _count_hashing(monkeypatch)
 
-    assert Checksums.verify(checksums, base_dir=tmp_path, cache_file=cache) == []
+    assert Checksums(base_dir=tmp_path, cache_file=cache).verify(checksums) == []
     assert hashed == []
 
     # without the cache, every file is read
-    assert Checksums.verify(checksums, base_dir=tmp_path) == []
+    assert Checksums(base_dir=tmp_path).verify(checksums) == []
     assert hashed == files
 
 
 def test_verify_hashes_a_changed_file_and_adds_it_to_the_cache(files, tmp_path, monkeypatch):
     cache = tmp_path / "checksums.parquet"
-    checksums = Checksums.compute(files, base_dir=tmp_path)
+    checksums = Checksums(base_dir=tmp_path).compute(files)
     hashed = _count_hashing(monkeypatch)
 
     # the first verification fills the cache, the second reads nothing
-    assert Checksums.verify(checksums, base_dir=tmp_path, cache_file=cache) == []
-    assert Checksums.verify(checksums, base_dir=tmp_path, cache_file=cache) == []
+    assert Checksums(base_dir=tmp_path, cache_file=cache).verify(checksums) == []
+    assert Checksums(base_dir=tmp_path, cache_file=cache).verify(checksums) == []
     assert hashed == files
 
     hashed.clear()
     original = files[0].read_bytes()
     files[0].write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
 
-    mismatches = Checksums.verify(checksums, base_dir=tmp_path, cache_file=cache)
+    mismatches = Checksums(base_dir=tmp_path, cache_file=cache).verify(checksums)
 
     assert mismatches == ["part-0.parquet: content changed"]
     assert hashed == [files[0]]
 
 
 def test_verify_logs_a_cache_it_cannot_write(files, tmp_path, caplog):
-    checksums = Checksums.compute(files, base_dir=tmp_path)
+    checksums = Checksums(base_dir=tmp_path).compute(files)
     blocked = tmp_path / "blocked"
     blocked.write_text("a file, not a directory")
 
-    assert Checksums.verify(checksums, base_dir=tmp_path, cache_file=blocked / "checksums.parquet") == []
+    assert Checksums(base_dir=tmp_path, cache_file=blocked / "checksums.parquet").verify(checksums) == []
     assert "cannot write the checksum cache" in caplog.text
 
 
@@ -119,7 +119,7 @@ def test_a_file_input_records_its_checksums_and_round_trips(files):
     adf = data_input.load()
 
     assert adf.collect().height == 4
-    assert data_input.checksums == Checksums.compute(files)
+    assert data_input.checksums == Checksums().compute(files)
 
     description = data_input.describe()
     assert description["class"] == "damast.core.data_input.FileInput"

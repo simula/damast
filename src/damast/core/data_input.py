@@ -54,7 +54,10 @@ class FileChecksum(BaseModel):
 
 
 class Checksums:
-    """SHA-256 checksums of files, with an optional cache of the files already hashed."""
+    """
+    SHA-256 checksums of files - recorded relative to a directory, and with a cache of the files hashed before,
+    if given.
+    """
 
     #: Bytes read at a time while hashing
     CHUNK_SIZE: ClassVar[int] = 16 * 1024 * 1024
@@ -66,6 +69,21 @@ class Checksums:
         "mtime_ns": pl.Int64,
         "sha256": pl.String,
     }
+
+    def __init__(self, base_dir: Path | str | None = None, cache_file: Path | str | None = None):
+        """
+        :param base_dir: If given, the paths are recorded relative to it, and recorded paths are read relative to it
+        :param cache_file: A Parquet file of the files hashed before; created or extended - a file is only
+            hashed again if its size or modification time changed
+        """
+        self.base_dir = None if base_dir is None else Path(base_dir)
+        self.cache_file = None if cache_file is None else Path(cache_file)
+
+        #: Per resolved path its size, modification time and SHA-256: the cache, while computing or verifying
+        self._cache: dict[str, tuple[int, int, str]] = {}
+
+        #: The files hashed while computing or verifying, to add to the cache
+        self._new_rows: list[tuple[str, int, int, str]] = []
 
     @classmethod
     def sha256(cls, path: Path | str) -> str:
@@ -82,24 +100,16 @@ class Checksums:
 
         return digest.hexdigest()
 
-    @classmethod
-    def compute(cls,
-                files: Iterable[Path | str],
-                base_dir: Path | str | None = None,
-                cache_file: Path | str | None = None) -> list[FileChecksum]:
+    def compute(self, files: Iterable[Path | str]) -> list[FileChecksum]:
         """
         The checksums of files, in the order given.
 
         :param files: The files
-        :param base_dir: If given, the paths are recorded relative to it
-        :param cache_file: A Parquet file of the files hashed before; created or extended - a file is only
-            hashed again if its size or modification time changed
         :return: Per file its path, size and SHA-256
         """
-        cache = cls._read_cache(cache_file)
+        self._read_cache()
 
         checksums = []
-        new_rows = []
 
         with tqdm(total=len(files), disable=logger.getEffectiveLevel() > logging.INFO) as pbar:
             for file in files:
@@ -109,19 +119,15 @@ class Checksums:
                 file = Path(file)
                 stat = file.stat()
 
-                sha256 = cls._cached_sha256(file, stat, cache, new_rows)
+                sha256 = self._cached_sha256(file, stat)
 
-                path = file if base_dir is None else file.resolve().relative_to(Path(base_dir).resolve())
+                path = file if self.base_dir is None else file.resolve().relative_to(self.base_dir.resolve())
                 checksums.append(FileChecksum(path=str(path), size=stat.st_size, sha256=sha256))
 
-        cls._write_cache(cache_file, cache, new_rows)
+        self._write_cache()
         return checksums
 
-    @classmethod
-    def verify(cls,
-               checksums: Iterable[FileChecksum],
-               base_dir: Path | str | None = None,
-               cache_file: Path | str | None = None) -> list[str]:
+    def verify(self, checksums: Iterable[FileChecksum]) -> list[str]:
         """
         The files that are no longer as recorded.
 
@@ -129,19 +135,15 @@ class Checksums:
         SHA-256 is the recorded one, is not read - only the files the cache does not cover, or that changed
         since, are hashed, and added to the cache.
 
-        :param checksums: The recorded checksums
-        :param base_dir: The directory the recorded paths are relative to, if they are
-        :param cache_file: A Parquet file of the files hashed before, as :meth:`compute` keeps it; created or
-            extended
+        :param checksums: The recorded checksums - relative to the base directory, if they are
         :return: A message per file that is missing, or whose size or content changed - empty if all match
         """
-        cache = cls._read_cache(cache_file)
+        self._read_cache()
 
-        new_rows = []
         mismatches = []
         with tqdm(total=len(checksums), disable=logger.getEffectiveLevel() > logging.INFO) as pbar:
             for checksum in checksums:
-                file = Path(checksum.path) if base_dir is None else Path(base_dir) / checksum.path
+                file = Path(checksum.path) if self.base_dir is None else self.base_dir / checksum.path
                 pbar.set_description(f"Verifying checksum: {file}")
                 pbar.update(1)
 
@@ -154,67 +156,59 @@ class Checksums:
                     mismatches.append(f"{checksum.path}: size {stat.st_size} instead of {checksum.size}")
                     continue
 
-                if cls._cached_sha256(file, stat, cache, new_rows) != checksum.sha256:
+                if self._cached_sha256(file, stat) != checksum.sha256:
                     mismatches.append(f"{checksum.path}: content changed")
 
-        cls._write_cache(cache_file, cache, new_rows)
+        self._write_cache()
         return mismatches
 
-    @classmethod
-    def _cached_sha256(cls,
-                       file: Path,
-                       stat: os.stat_result,
-                       cache: dict[str, tuple[int, int, str]],
-                       new_rows: list[tuple[str, int, int, str]]) -> str:
+    def _cached_sha256(self, file: Path, stat: os.stat_result) -> str:
         """
         The SHA-256 of a file - from the cache if its size and modification time are unchanged, otherwise
-        hashed and appended to ``new_rows``.
+        hashed and kept to add to the cache.
         """
         key = str(file.resolve())
-        cached = cache.get(key)
+        cached = self._cache.get(key)
         if cached is not None and cached[:2] == (stat.st_size, stat.st_mtime_ns):
             return cached[2]
 
-        sha256 = cls.sha256(file)
-        new_rows.append((key, stat.st_size, stat.st_mtime_ns, sha256))
+        sha256 = self.sha256(file)
+        self._new_rows.append((key, stat.st_size, stat.st_mtime_ns, sha256))
         return sha256
 
-    @classmethod
-    def _read_cache(cls, cache_file: Path | str | None) -> dict[str, tuple[int, int, str]]:
-        """The cached checksums: per resolved path its size, modification time and SHA-256."""
-        if cache_file is None or not Path(cache_file).is_file():
-            return {}
+    def _read_cache(self) -> None:
+        """Read the cached checksums - none without a cache file - with no file hashed yet."""
+        self._new_rows = []
+        self._cache = {}
+        if self.cache_file is None or not self.cache_file.is_file():
+            return
 
-        frame = pl.read_parquet(cache_file)
-        return {path: (size, mtime_ns, sha256) for path, size, mtime_ns, sha256 in frame.iter_rows()}
+        frame = pl.read_parquet(self.cache_file)
+        self._cache = {path: (size, mtime_ns, sha256) for path, size, mtime_ns, sha256 in frame.iter_rows()}
 
-    @classmethod
-    def _write_cache(cls,
-                     cache_file: Path | str | None,
-                     cache: dict[str, tuple[int, int, str]],
-                     new_rows: list[tuple[str, int, int, str]]) -> None:
+    def _write_cache(self) -> None:
         """
         Write the cache with the newly hashed files, which replace older entries of the same path - nothing
         without a cache or new rows. A cache that cannot be written, e.g. read-only, is only logged: it saves
         time, the checksums do not depend on it.
         """
-        if cache_file is None or not new_rows:
+        cache_file = self.cache_file
+        if cache_file is None or not self._new_rows:
             return
 
-        rows = {path: (path, *values) for path, values in cache.items()}
-        rows.update({row[0]: row for row in new_rows})
+        rows = {path: (path, *values) for path, values in self._cache.items()}
+        rows.update({row[0]: row for row in self._new_rows})
 
-        cache_file = Path(cache_file)
         staged = cache_file.with_name(f".{cache_file.name}.{os.getpid()}.unfinished")
         try:
             cache_file.parent.mkdir(parents=True, exist_ok=True)
-            pl.DataFrame(list(rows.values()), schema=cls.CACHE_SCHEMA, orient="row").write_parquet(staged)
+            pl.DataFrame(list(rows.values()), schema=self.CACHE_SCHEMA, orient="row").write_parquet(staged)
             staged.replace(cache_file)
         except OSError as e:
             with contextlib.suppress(OSError):
                 staged.unlink(missing_ok=True)
 
-            logger.warning(f"{cls.__name__}._write_cache: cannot write the checksum cache {cache_file} - {e}")
+            logger.warning(f"{self.__class__.__name__}._write_cache: cannot write the checksum cache {cache_file} - {e}")
 
 
 class DataInput(ABC):
@@ -313,7 +307,7 @@ class FileInput(DataInput):
 
     def load(self) -> AnnotatedDataFrame:
         if self.checksums is None:
-            self.checksums = Checksums.compute(self._files)
+            self.checksums = Checksums().compute(self._files)
         else:
             self.mismatches = self.check(self.checksums, verify=self.verify, owner=self)
 
@@ -344,11 +338,11 @@ class FileInput(DataInput):
         :param verify: Whether a mismatch is an error
         :param owner: The input, for messages
         :param base_dir: The directory the recorded paths are relative to, if they are
-        :param cache_file: A cache of the checksums, see :meth:`Checksums.verify`
+        :param cache_file: A cache of the checksums, see :class:`Checksums`
         :return: The mismatches, if not an error
         :raise ValueError: On a mismatch, if ``verify``
         """
-        mismatches = Checksums.verify(checksums, base_dir=base_dir, cache_file=cache_file)
+        mismatches = Checksums(base_dir=base_dir, cache_file=cache_file).verify(checksums)
         if not mismatches:
             return []
 
