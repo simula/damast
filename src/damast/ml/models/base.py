@@ -257,7 +257,8 @@ class BaseModel(ABC):
               reduce_lr_factor: float = 0.5,
               **kwargs) -> None:
         """
-        Train the model, keeping the weights of its best epoch.
+        Train the model, keeping the weights of its best epoch - a model without trainable weights, e.g. a fixed
+        baseline, only evaluated instead (:meth:`_evaluate_untrained`).
 
         :param training_data: The training data
         :param validation_data: The validation data
@@ -272,6 +273,14 @@ class BaseModel(ABC):
             ``reduce_lr_factor`` - None to keep the learning rate
         :param reduce_lr_factor: Factor the learning rate is reduced by
         """
+        if not self.model.trainable_weights:
+            self._evaluate_untrained(training_data,
+                                     validation_data,
+                                     steps=kwargs.get("steps_per_epoch"),
+                                     validation_steps=kwargs.get("validation_steps"),
+                                     save_history=save_history)
+            return
+
         try:
             callbacks = []
             # check https://keras.io/api/callbacks/ for available callbacks
@@ -330,6 +339,42 @@ class BaseModel(ABC):
                                           )
         except Exception as e:
             raise RuntimeError(f"{self.__class__.__name__}: Training of {self.name} failed") from e
+
+    def _evaluate_untrained(self,
+                            training_data: Generator,
+                            validation_data: Generator,
+                            steps: int | None,
+                            validation_steps: int | None,
+                            save_history: bool) -> None:
+        """
+        Instead of the training of a model without trainable weights, which could not change it: its weights as
+        the best checkpoint, and as its history one epoch - its losses and metrics on the training and the
+        validation data, as an epoch of :meth:`train` records them.
+
+        :param training_data: The training data
+        :param validation_data: The validation data
+        :param steps: The training batches to evaluate on - all if None
+        :param validation_steps: The validation batches to evaluate on - all if None
+        :param save_history: Whether to write the history
+        """
+        logger.info(f"{self.__class__.__name__}._evaluate_untrained: {self.name} has no trainable weights - not"
+                    f" trained, only evaluated")
+        self.history = None
+
+        self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
+        self.model.save_weights(self.checkpoints_dir / CHECKPOINT_BEST)
+        if not save_history:
+            return
+
+        fit = self.model.evaluate(training_data, steps=steps, return_dict=True, verbose=0)
+        validation = self.model.evaluate(validation_data, steps=validation_steps, return_dict=True, verbose=0)
+        row = {
+            "epoch": 0,
+            **fit,
+            **{f"val_{name}": value for name, value in validation.items()},
+        }
+        columns = ["epoch", *sorted(set(row) - {"epoch"})]
+        pd.DataFrame([row], columns=columns).to_csv(self.model_dir / HISTORY_FILENAME, index=False)
 
     def get_evaluations(self) -> DataFrame:
         """

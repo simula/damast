@@ -148,3 +148,39 @@ def test_a_training_without_improvement_reduces_the_learning_rate_and_stops_earl
     # the rate each epoch trained with: halved after every epoch without an improvement
     assert history["learning_rate"].to_list() == pytest.approx([1e-3, 1e-3, 5e-4])
     assert float(keras.ops.convert_to_numpy(model.model.optimizer.learning_rate)) == pytest.approx(2.5e-4)
+
+
+def test_a_model_without_trainable_weights_is_evaluated_not_trained(tmp_path):
+    """A fixed baseline cannot change by training - its epochs would only wait for early stopping."""
+    import numpy as np
+    import polars as pl
+
+    from damast.ml.models.base import HISTORY_FILENAME
+
+    class FixedModel(BaseModel):
+        input_specs = {"a": {"length": 1}}
+        output_specs = {"a": {"length": 1}}
+
+        def _init_model(self):
+            inputs = keras.Input(shape=(5, 1))
+            dense = keras.layers.Dense(1, trainable=False)
+            self.model = keras.Model(inputs, dense(keras.layers.Flatten()(inputs)))
+
+    def batches():
+        rng = np.random.default_rng(0)
+        while True:
+            yield rng.random((4, 5, 1), dtype=np.float32), rng.random((4, 1), dtype=np.float32)
+
+    model = FixedModel(name="fixed", features=["a"], targets=["a"], output_dir=tmp_path)
+    model.build()
+    weights = [w.copy() for w in model.model.get_weights()]
+
+    model.train(batches(), batches(), epochs=10, steps_per_epoch=2, validation_steps=1)
+
+    # one epoch, of its losses on the training and the validation data - as a trained model's history
+    history = pl.read_csv(model.model_dir / HISTORY_FILENAME)
+    assert history["epoch"].to_list() == [0]
+    assert {"loss", "val_loss"} <= set(history.columns)
+    # its weights are the best checkpoint, as of a trained model
+    model.load_best_weights()
+    assert all(np.array_equal(a, b) for a, b in zip(model.model.get_weights(), weights, strict=True))
