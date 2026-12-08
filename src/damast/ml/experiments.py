@@ -1201,7 +1201,8 @@ class Experiment:
                            adf: AnnotatedDataFrame,
                            group: str,
                            group_ids: list[Any] | None,
-                           max_windows: int | None = None) -> pl.DataFrame:
+                           max_windows: int | None = None,
+                           seed: int | None = None) -> pl.DataFrame:
         """
         The fixed, non-overlapping windows an evaluation of a window task passes over.
 
@@ -1209,6 +1210,7 @@ class Experiment:
         :param group: Column identifying a group
         :param group_ids: The groups to evaluate on, all if None
         :param max_windows: If given, at most this many windows, drawn at random
+        :param seed: If given, the seed of that draw alone - the same windows whatever was drawn before
         :return: The windows, see :func:`damast.data_handling.accessors.GroupWindowAccessor.tile_windows`
         """
         task = self.learning_task
@@ -1226,7 +1228,7 @@ class Experiment:
         else:
             horizon = task.forecast_horizon
         return gwa.tile_windows(groups=group_ids, window=task.window, forecast_horizon=horizon,
-                                max_gap=task.max_gap, max_windows=max_windows)
+                                max_gap=task.max_gap, max_windows=max_windows, seed=seed)
 
     def instantiate_model(self,
                           model_instance_description: ModelInstanceDescription,
@@ -1579,7 +1581,8 @@ class Experiment:
             excluded = int(leave_out.sum())
             selected = selected.filter(~leave_out)
 
-        windows = experiment.evaluation_windows(features, group, selected.to_list(), max_windows=max_windows)
+        windows = experiment.evaluation_windows(features, group, selected.to_list(), max_windows=max_windows,
+                                                seed=seed)
         models = [experiment.instantiate_model(mid, output_dir=Path(run_dir), suffix=experiment.model_suffix)
                   for mid in task.models]
         results = experiment.evaluate_on_windows(models, features, group, windows,
@@ -1752,8 +1755,9 @@ class Experiment:
         """The evaluation of the trained models on the test groups - on fixed windows, or on drawn batches."""
         group_column = self.learning_task.group_column
         if self._evaluation_steps is None:
+            # drawn by the seed alone: the same test windows however long the models before trained
             windows = self.evaluation_windows(features, group=group_column, group_ids=test_group,
-                                              max_windows=self.max_evaluation_windows)
+                                              max_windows=self.max_evaluation_windows, seed=self.seed)
             return self.evaluate_on_windows(self._trained_models, features, group=group_column, windows=windows,
                                             output_dir=experiment_dir, dataset_label="test")
 

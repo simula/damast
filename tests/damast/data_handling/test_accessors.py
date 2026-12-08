@@ -574,6 +574,21 @@ def test_group_window_accessor_tile_windows_subsample_repeats_with_the_seed(irre
     assert first.with_row_index().sort("id", "window_start")["index"].to_list() == list(range(20))
 
 
+def test_group_window_accessor_tile_windows_with_a_seed_ignore_the_draws_before(irregular_dataframe):
+    from damast.utils import set_random_seed
+
+    gwa = GroupWindowAccessor(irregular_dataframe, group_column="id", timestamp_column="timestamp")
+
+    set_random_seed(7)
+    first = gwa.tile_windows(window=WINDOW, max_gap=MAX_GAP, max_windows=20, seed=3)
+    # e.g. a training drawing batches before
+    np.random.random(100)
+    second = gwa.tile_windows(window=WINDOW, max_gap=MAX_GAP, max_windows=20, seed=3)
+
+    assert first.height == 20 and first.equals(second)
+    assert not first.equals(gwa.tile_windows(window=WINDOW, max_gap=MAX_GAP, max_windows=20, seed=4))
+
+
 def test_group_window_accessor_batches_repeat_with_the_seed(irregular_dataframe):
     from damast.utils import set_random_seed
 

@@ -656,7 +656,8 @@ class GroupWindowAccessor(_GroupAccessorBase):
                      window: str | timedelta | float = "30m",
                      forecast_horizon: str | timedelta | float | None = None,
                      max_gap: str | timedelta | float = "5m",
-                     max_windows: int | None = None) -> pl.DataFrame:
+                     max_windows: int | None = None,
+                     seed: int | None = None) -> pl.DataFrame:
         """
         List the non-overlapping windows of the groups, as a pass with ``infinite=False`` uses them.
 
@@ -669,6 +670,8 @@ class GroupWindowAccessor(_GroupAccessorBase):
         :param forecast_horizon: Duration of the forecast horizon, if any
         :param max_gap: Maximum time between two consecutive rows that may be interpolated
         :param max_windows: If given, at most this many windows, drawn at random and kept in order
+        :param seed: If given, the windows are drawn by a generator of their own with this seed - the same windows
+            whatever was drawn before, e.g. by a training; otherwise by numpy's global generator
         :return: Dataframe with the group column and ``window_start``, in the type of the timestamp column
         """
         span = self._to_time_units("window", window)
@@ -683,7 +686,8 @@ class GroupWindowAccessor(_GroupAccessorBase):
         segment_idx, t0 = self._tile(segments=segments, span=span)
 
         if max_windows is not None and len(t0) > max_windows:
-            selected = np.sort(np.random.choice(len(t0), size=max_windows, replace=False))
+            rng = np.random if seed is None else np.random.default_rng(seed)
+            selected = np.sort(rng.choice(len(t0), size=max_windows, replace=False))
             segment_idx, t0 = segment_idx[selected], t0[selected]
 
         dtype = XDataFrame(self.df).dtype(self.timestamp_column)
