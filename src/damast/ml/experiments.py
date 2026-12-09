@@ -499,6 +499,17 @@ class Experiment:
     #: Features forming a one-hot group, by which the evaluation on fixed windows is broken down
     evaluation_groups: list[str] | None
 
+    #: The sine and cosine of the course among the features, by which a forecast's evaluation is broken down
+    #: into the strata of :attr:`TURN_STRATA`
+    course_features: list[str] | None
+
+    #: Strata of the turn of a window's forecast, in degrees: [from, to)
+    TURN_STRATA: ClassVar[dict[str, tuple[float, float]]] = {
+        "straight": (0.0, 10.0),
+        "moderate": (10.0, 45.0),
+        "turning": (45.0, 181.0),
+    }
+
     output_directory: Path
     label: str
 
@@ -523,6 +534,7 @@ class Experiment:
                  evaluation={},
                  seed: int | None = None,
                  max_evaluation_windows: int | None = None,
+                 max_windows_per_group: int | None = None,
                  reference_model: str | None = None,
                  environment: dict[str, Any] | None = None,
                  partitions: int | PartitionCount | dict[str, Any] = 1,
@@ -530,6 +542,7 @@ class Experiment:
                  stage_store: bool = True,
                  protocol: Protocol | list[dict[str, Any]] | None = None,
                  evaluation_groups: list[str] | None = None,
+                 course_features: list[str] | None = None,
                  evaluations: list[DatasetEvaluation | dict[str, Any]] | None = None,
                  evaluated: dict[str, str] | None = None,
                  ):
@@ -553,6 +566,9 @@ class Experiment:
             the initial weights - see :func:`damast.utils.set_random_seed`
         :param max_evaluation_windows: If given, the evaluation on fixed windows uses at most this many,
             drawn at random
+        :param max_windows_per_group: If given, fixed windows - of the test, the evaluations and the
+            validation - hold at most this many of each group, drawn at random before
+            ``max_evaluation_windows``
         :param reference_model: Class name of one of the task's models, e.g. ``"ConstantVelocity"`` - the
             evaluation on fixed windows of a forecast then gives each model's skill relative to it, see
             :meth:`damast.ml.evaluation.ForecastMetrics.skill_scores`
@@ -571,6 +587,9 @@ class Experiment:
         :param evaluation_groups: Features of the task forming a one-hot group, e.g. a vessel's type - the
             evaluation on fixed windows then also gives each group's metrics (and skill), by the group of a
             window's last input step, see :meth:`evaluate_on_windows`
+        :param course_features: The sine and cosine of the course among the features of a forecast of an east and
+            north displacement - the evaluation on fixed windows then also gives the metrics (and skill) per
+            stratum of the forecast's turn (:attr:`TURN_STRATA`, :meth:`turn_degrees`)
         :param evaluations: Evaluations of the trained models on other data, done by a run after the test - see
             :class:`DatasetEvaluation`; a window task only
         :param evaluated: Per evaluation of an earlier run the path of its ``evaluation.yaml``, relative to the run's
@@ -604,6 +623,7 @@ class Experiment:
         self._trained_models = []
         self.seed = seed
         self.max_evaluation_windows = max_evaluation_windows
+        self.max_windows_per_group = max_windows_per_group
 
         model_classes = [m.model.__name__ for m in self.learning_task.models]
         if reference_model is not None and reference_model not in model_classes:
@@ -617,6 +637,15 @@ class Experiment:
         if unknown:
             raise ValueError(f"{self.__class__.__name__}.__init__: the evaluation groups {unknown} are not"
                              f" features of the task")
+
+        self.course_features = None if course_features is None else list(course_features)
+        if self.course_features is not None:
+            task = self.learning_task
+            if (len(self.course_features) != 2 or not set(self.course_features) <= set(task.features)
+                    or getattr(task, "target_reference", None) != "last_input" or len(task.targets) != 2):
+                raise ValueError(f"{self.__class__.__name__}.__init__: course_features must be the sine and cosine"
+                                 f" of the course among the features of a forecast of an east and north"
+                                 f" displacement (target_reference='last_input'), got {self.course_features}")
 
         self.partitions = PartitionCount.create(partitions)
         self.partitioned = partitioned
@@ -1269,7 +1298,8 @@ class Experiment:
             horizon = task.forecast_horizon
         return gwa.tile_windows(groups=group_ids, window=task.window, forecast_horizon=horizon,
                                 max_gap=task.max_gap, max_windows=max_windows, seed=seed,
-                                segment_breaks=getattr(task, "segment_breaks", None) if segment_breaks else None)
+                                segment_breaks=getattr(task, "segment_breaks", None) if segment_breaks else None,
+                                max_windows_per_group=self.max_windows_per_group)
 
     def instantiate_model(self,
                           model_instance_description: ModelInstanceDescription,
@@ -1410,7 +1440,9 @@ class Experiment:
         :attr:`evaluation_groups`, each model's ``groups`` hold the same per group - its windows, metrics and
         skill - for the windows whose last input step is in the group. With the task's ``segment_breaks``, the
         predictions mark the windows that contain one (``spans_break``), and each model's ``without_breaks``
-        holds its windows, metrics and skill on the others - the windows a training draws from.
+        holds its windows, metrics and skill on the others - the windows a training draws from. With
+        :attr:`course_features`, the predictions hold the turn of each window (``turn_deg``, see
+        :meth:`turn_degrees`), and each model's ``turns`` the same per stratum of :attr:`TURN_STRATA` with windows.
 
         :param models: The trained models
         :param adf: The dataframe with the features
@@ -1445,6 +1477,9 @@ class Experiment:
             predictions = self._predictions_frame(windows, y_true, y_pred, last_inputs, std)
             if spans_break is not None:
                 predictions = predictions.with_columns(spans_break)
+            turns = self.turn_degrees(y_true, last_inputs)
+            if turns is not None:
+                predictions = predictions.with_columns(pl.Series("turn_deg", turns))
             predictions.write_parquet(directory / f"predictions-{dataset_label}.parquet")
 
             results[model.name] = self._window_results(y_true, y_pred, log_variance)
@@ -1453,18 +1488,54 @@ class Experiment:
         self._add_skill(results, is_forecast)
 
         if spans_break is not None:
-            keep = ~spans_break.to_numpy()
-            without_breaks = {name: self._window_results(y_true[keep], y_pred[keep],
-                                                         None if log_variance is None else log_variance[keep])
-                              for name, (y_true, y_pred, log_variance, _) in evaluated.items()}
-            self._add_skill(without_breaks, is_forecast)
-            for name, result in without_breaks.items():
+            for name, result in self._subset_results(evaluated, ~spans_break.to_numpy(), is_forecast).items():
                 results[name]["without_breaks"] = result
+
+        if self.course_features is not None and evaluated:
+            y_true, _, _, last_inputs = next(iter(evaluated.values()))
+            turns = self.turn_degrees(y_true, last_inputs)
+            for stratum, (low, high) in self.TURN_STRATA.items():
+                in_stratum = (turns >= low) & (turns < high)
+                if not in_stratum.any():
+                    continue
+
+                for name, result in self._subset_results(evaluated, in_stratum, is_forecast).items():
+                    results[name].setdefault("turns", {})[stratum] = result
 
         if self.evaluation_groups:
             for name, groups in self.group_results(evaluated, is_forecast).items():
                 results[name]["groups"] = groups
 
+        return results
+
+    def turn_degrees(self, y_true: np.ndarray, last_inputs: np.ndarray) -> np.ndarray | None:
+        """
+        The turn of each window's forecast: the angle between the course of its last input step and the true
+        displacement at its last forecast step, in degrees from 0 to 180 - 0 for no displacement. Computed from
+        the truth, it says how hard a window is to forecast, not anything a model may use.
+
+        :param y_true: The true east and north displacements, per window and step
+        :param last_inputs: The last input step of each window's features
+        :return: The turn per window - None without :attr:`course_features`
+        """
+        if self.course_features is None:
+            return None
+
+        features = self.learning_task.features
+        sin, cos = (last_inputs[:, features.index(f)] for f in self.course_features)
+        east, north = y_true[:, -1, 0], y_true[:, -1, 1]
+        turn = np.degrees(np.abs(np.angle(np.exp(1j * (np.arctan2(east, north) - np.arctan2(sin, cos))))))
+        return np.where(np.hypot(east, north) > 0, turn, 0.0)
+
+    def _subset_results(self,
+                        evaluated: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray]],
+                        keep: np.ndarray,
+                        is_forecast: bool) -> dict[str, dict[str, Any]]:
+        """Per model its windows, metrics and skill on the windows ``keep`` selects."""
+        results = {name: self._window_results(y_true[keep], y_pred[keep],
+                                              None if log_variance is None else log_variance[keep])
+                   for name, (y_true, y_pred, log_variance, _) in evaluated.items()}
+        self._add_skill(results, is_forecast)
         return results
 
     def _spans_break(self, adf: AnnotatedDataFrame, group: str, windows: pl.DataFrame) -> pl.Series | None:
@@ -1853,6 +1924,7 @@ class Experiment:
         yield "evaluation", self._evaluation_report
         yield "seed", self.seed
         yield "max_evaluation_windows", self.max_evaluation_windows
+        yield "max_windows_per_group", self.max_windows_per_group
         yield "reference_model", self.reference_model
         yield "environment", self.environment
         yield "partitions", PartitionCount.describe_count(self.partitions)
@@ -1860,5 +1932,6 @@ class Experiment:
         yield "stage_store", self.stage_store
         yield "protocol", self.protocol.to_list()
         yield "evaluation_groups", self.evaluation_groups
+        yield "course_features", self.course_features
         yield "evaluations", [e.model_dump(mode="json") for e in self.evaluations]
         yield "evaluated", self.evaluated

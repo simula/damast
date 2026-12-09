@@ -24,6 +24,7 @@ from damast.ml import keras
 from damast.ml.models.sequence import GroupHeadSelection, SequenceModel
 
 __all__ = [
+    "CourseFrame",
     "DeadReckoning",
     "DeadReckoningCorrected",
     "DeadReckoningGroupHeads",
@@ -82,6 +83,41 @@ class DeadReckoningLayer(keras.layers.Layer):
             "cos_index": self.cos_index,
             "step_hours": self.step_hours,
             "trainable_gain": self.trainable_gain,
+        }
+
+
+@keras.saving.register_keras_serializable(package="damast")
+class CourseFrame(keras.layers.Layer):
+    """
+    A displacement along and across the last step's course (to starboard), turned into one east and north - so that
+    a learned correction is the same for a vessel whatever its heading.
+
+    With the course as sine and cosine: ``east = along * sin + across * cos``, ``north = along * cos - across * sin``.
+    A window without a course (sine and cosine 0) gets no correction.
+
+    :param sin_index: Index of the course's sine among the features
+    :param cos_index: Index of the course's cosine
+    """
+
+    def __init__(self, sin_index: int, cos_index: int, **kwargs):
+        super().__init__(**kwargs)
+        self.sin_index = sin_index
+        self.cos_index = cos_index
+
+    def call(self, inputs):
+        window, displacement = inputs
+        sin = window[:, -1, self.sin_index][:, None]
+        cos = window[:, -1, self.cos_index][:, None]
+        along, across = displacement[..., 0], displacement[..., 1]
+
+        return keras.ops.stack([along * sin + across * cos,
+                                along * cos - across * sin], axis=-1)
+
+    def get_config(self):
+        return {
+            **super().get_config(),
+            "sin_index": self.sin_index,
+            "cos_index": self.cos_index,
         }
 
 
@@ -161,26 +197,56 @@ class DeadReckoningCorrected(DeadReckoning):
     model is exactly :class:`DeadReckoning`, and training only has to learn the deviations: turns, slowing down,
     speeding up. If probabilistic, the log-variances come from the same body.
 
+    In the ``"course"`` frame the dense layer gives the correction along and across the last course
+    (:class:`CourseFrame`), as forecasts in a frame turned by the heading do (e.g. Ma et al., EnvShip, arXiv
+    2606.15240) - a turn to starboard is then the same correction on every heading. ``"east_north"`` gives it east
+    and north, as models trained before the frame existed did - their weights only fit that frame.
+
     :param horizon_s: The forecast horizon, in seconds
     :param body: The correction's body, one of :attr:`BODIES`
     :param heads: Number of attention heads of a ``"transformer"`` body
     :param blocks: Number of attention blocks of a ``"transformer"`` body
+    :param correction_frame: The frame of the correction, one of :attr:`CORRECTION_FRAMES`
     :param kwargs: See :class:`DeadReckoning`
     """
 
     CORRECTED: ClassVar[bool] = True
 
-    def __init__(self, horizon_s: float, body: str = "lstm", heads: int = 4, blocks: int = 2, **kwargs):
+    #: The frames a correction can be learned in
+    CORRECTION_FRAMES: ClassVar[tuple[str, ...]] = (
+        "east_north",
+        "course",
+    )
+
+    def __init__(self,
+                 horizon_s: float,
+                 body: str = "lstm",
+                 heads: int = 4,
+                 blocks: int = 2,
+                 correction_frame: str = "east_north",
+                 **kwargs):
         if body not in self.BODIES:
             raise ValueError(f"{self.__class__.__name__}.__init__: body must be one of {self.BODIES}, got {body!r}")
+        if correction_frame not in self.CORRECTION_FRAMES:
+            raise ValueError(f"{self.__class__.__name__}.__init__: correction_frame must be one of"
+                             f" {self.CORRECTION_FRAMES}, got {correction_frame!r}")
 
         self.body = body
         self.heads = heads
         self.blocks = blocks
+        self.correction_frame = correction_frame
         super().__init__(horizon_s=horizon_s, **kwargs)
 
     def _correction(self, inputs, x):
-        return self._steps(x, name="correction", zeros=True)
+        return self._in_frame(inputs, self._steps(x, name="correction", zeros=True))
+
+    def _in_frame(self, inputs, correction):
+        """The correction east and north, from the frame it was learned in."""
+        if self.correction_frame == "east_north":
+            return correction
+
+        _, sin, cos = (self.features.index(name) for name in self.KINEMATICS)
+        return CourseFrame(sin_index=sin, cos_index=cos)([inputs, correction])
 
 
 class DeadReckoningGroupHeads(DeadReckoningCorrected):
@@ -209,4 +275,5 @@ class DeadReckoningGroupHeads(DeadReckoningCorrected):
 
     def _correction(self, inputs, x):
         heads = self._steps(x, name="group_heads", zeros=True, groups=len(self.groups))
-        return GroupHeadSelection([self.features.index(group) for group in self.groups])([inputs, heads])
+        correction = GroupHeadSelection([self.features.index(group) for group in self.groups])([inputs, heads])
+        return self._in_frame(inputs, correction)

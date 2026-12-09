@@ -31,6 +31,7 @@ __all__ = [
     "MOTION_FEATURES",
     "NAV_STATUS_FEATURES",
     "PositionJump",
+    "VesselPositionJump",
     "VESSEL_GROUPS",
     "VESSEL_GROUP_FEATURES",
     "Speed",
@@ -556,11 +557,60 @@ class PositionJump(PipelineElement):
     @damast.core.input({"speed": {"unit": "km / h"}, "delta_distance": {"unit": "km"}})
     @damast.core.output({"position_jump": {"representation_type": bool}})
     def transform(self, df: AnnotatedDataFrame) -> AnnotatedDataFrame:
-        speed, delta_distance = self.get_name("speed"), self.get_name("delta_distance")
-        jump = ((pl.col(speed) > self.max_speed_kn * self.KMH_PER_KN)
-                & (pl.col(delta_distance) > self.min_distance_km)).fill_null(False)
+        df.lazyframe = df.lazyframe.with_columns(self._jump(pl.lit(self.max_speed_kn)))
+        return df
 
-        df.lazyframe = df.lazyframe.with_columns(jump.alias(self.get_name("position_jump")))
+    def _jump(self, max_speed_kn: pl.Expr) -> pl.Expr:
+        """Whether a row's position jumped, with the highest plausible speed of its row in knots."""
+        speed, delta_distance = self.get_name("speed"), self.get_name("delta_distance")
+        jump = ((pl.col(speed) > max_speed_kn * self.KMH_PER_KN)
+                & (pl.col(delta_distance) > self.min_distance_km)).fill_null(False)
+        return jump.alias(self.get_name("position_jump"))
+
+
+class VesselPositionJump(PositionJump):
+    """
+    A :class:`PositionJump` with the highest plausible speed of the vessel's group (:data:`VESSEL_GROUPS`, by its
+    ``vessel_ship_type`` - see :meth:`KinematicsPipeline.vessel_groups`), ``max_speed_kn`` for any other vessel.
+
+    The default limits are the speed screening of the EnvShip benchmark (Ma et al., arXiv 2606.15240): 35 kn for
+    cargo and tankers, 45 for passenger vessels, 25 for fishing and 20 for tugs and service vessels, 55 otherwise.
+
+    :param max_speed_kn: Highest plausible speed of a vessel of no group in ``group_max_speed_kn``, in knots
+    :param min_distance_km: Shortest distance that counts as a jump, in km
+    :param group_max_speed_kn: Highest plausible speed per vessel group, in knots
+    """
+
+    #: Highest plausible speed per vessel group, in knots
+    GROUP_MAX_SPEED_KN: ClassVar[dict[str, float]] = {
+        "cargo": 35.0,
+        "passenger": 45.0,
+        "fishing": 25.0,
+        "tug_service": 20.0,
+    }
+
+    group_max_speed_kn: dict[str, float]
+
+    def __init__(self,
+                 max_speed_kn: float = 55.0,
+                 min_distance_km: float = 0.5,
+                 group_max_speed_kn: dict[str, float] | None = None):
+        super().__init__(max_speed_kn=max_speed_kn, min_distance_km=min_distance_km)
+        self.group_max_speed_kn = dict(self.GROUP_MAX_SPEED_KN if group_max_speed_kn is None else group_max_speed_kn)
+        unknown = sorted(set(self.group_max_speed_kn) - set(VESSEL_GROUPS))
+        if unknown:
+            raise ValueError(f"{self.__class__.__name__}.__init__: unknown vessel groups {unknown},"
+                             f" not in {list(VESSEL_GROUPS)}")
+
+    @damast.core.describe("Whether a position jumped from the previous one, by the speed of the vessel's group")
+    @damast.core.input({"speed": {"unit": "km / h"}, "delta_distance": {"unit": "km"}, "vessel_ship_type": {}})
+    @damast.core.output({"position_jump": {"representation_type": bool}})
+    def transform(self, df: AnnotatedDataFrame) -> AnnotatedDataFrame:
+        limits = {code: speed_kn for group, speed_kn in self.group_max_speed_kn.items() for code in VESSEL_GROUPS[group]}
+        max_speed_kn = (pl.col(self.get_name("vessel_ship_type"))
+                        .replace_strict(limits, default=self.max_speed_kn, return_dtype=pl.Float64))
+
+        df.lazyframe = df.lazyframe.with_columns(self._jump(max_speed_kn))
         return df
 
 

@@ -1187,3 +1187,54 @@ def test_segment_breaks_stay_out_of_training_and_are_reported_apart_in_the_test(
     windows = experiment.evaluation_windows(features, "mmsi", validate, segment_breaks=True)
     gwa = GroupWindowAccessor(features, group_column="mmsi", timestamp_column="date_time_utc")
     assert not gwa.spans_break(windows, "jump", window="10m", forecast_horizon="4m").any()
+
+
+class CourseSinCos(PipelineElement):
+    @damast.core.describe("The course as sine and cosine")
+    @damast.core.input({"cog": {}})
+    @damast.core.output({"cog_sin": {}, "cog_cos": {}})
+    def transform(self, df: AnnotatedDataFrame) -> AnnotatedDataFrame:
+        radians = pl.col(self.get_name("cog")).radians()
+        df.lazyframe = df.lazyframe.with_columns(radians.sin().alias(self.get_name("cog_sin")),
+                                                 radians.cos().alias(self.get_name("cog_cos")))
+        return df
+
+
+def test_a_forecast_is_evaluated_per_turn_and_at_most_so_many_windows_per_vessel(tmp_path):
+    from damast.domains.maritime.transformers import TrackCoordinates
+    from damast.ml.models.baselines import ConstantPosition
+
+    data = _temporal_dataset(tmp_path / "data.parquet")
+    pipeline = DataProcessingPipeline(name="tracks", base_dir=tmp_path) \
+        .add("track", TrackCoordinates(), name_mappings={"group": "mmsi", "sort": "date_time_utc"}) \
+        .add("course", CourseSinCos())
+    targets = ["track_east_km", "track_north_km"]
+    course = ["cog_sin", "cog_cos"]
+    task = TemporalForecastTask(
+        label="turns", pipeline=pipeline, features=[*targets, *course], targets=targets,
+        models=[ModelInstanceDescription(ConstantPosition, {"forecast_length": 2})],
+        group_column="mmsi", timestamp_column="date_time_utc",
+        window="10m", sequence_length=5, forecast_horizon="4m", forecast_length=2,
+        max_gap="5m", target_reference="last_input",
+        training_parameters=TrainingParameters(epochs=1, steps_per_epoch=1, validation_steps=1))
+    experiment = Experiment(learning_task=task, input_data=data, output_directory=tmp_path / "runs",
+                            batch_size=8, evaluation_steps=None, seed=7, reference_model="ConstantPosition",
+                            max_windows_per_group=4, course_features=course)
+
+    report = Path(experiment.run())
+
+    result = yaml.safe_load(report.read_text())["evaluation"]["ConstantPosition-turns"]
+    predictions = pl.read_parquet(report.parent / "ConstantPosition-turns" / "predictions-test.parquet")
+    assert predictions.group_by("mmsi").len()["len"].max() <= 4
+    assert predictions["turn_deg"].is_between(0, 180).all()
+
+    counts = {stratum: predictions["turn_deg"].is_between(low, high, closed="left").sum()
+              for stratum, (low, high) in Experiment.TURN_STRATA.items()}
+    assert {stratum: r["windows"] for stratum, r in result["turns"].items()} == \
+        {stratum: count for stratum, count in counts.items() if count}
+    assert all(r["skill"]["ade"] == 0.0 for r in result["turns"].values())
+
+    recorded = Experiment.from_file(report)
+    assert (recorded.max_windows_per_group, recorded.course_features) == (4, course)
+    with pytest.raises(ValueError, match="course_features must be"):
+        Experiment(learning_task=task, input_data=data, course_features=["cog_sin"])

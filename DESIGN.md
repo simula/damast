@@ -114,3 +114,33 @@ commits, not here.
   - The break column is part of the task (and of `columns`), so it is kept in the features, recorded in the
     specification and used again by a rerun.
   - The test's headline metrics stay those of all windows, comparable with runs without breaks.
+- **Revised:** 2026-12-09 - `VesselPositionJump`: the speed limit of the vessel's group (cargo 35, passenger 45,
+  fishing 25, tug and service 20 kn, otherwise 55), after the speed screening of the EnvShip benchmark (Ma et al.,
+  arXiv 2606.15240) - a jump of a slow vessel is caught below a limit for all vessels.
+
+## Evaluation per turn and per vessel
+
+- **Decided:** 2026-12-09
+- **What:** with `course_features` (the course's sine and cosine), the test of a forecast of an east and north
+  displacement also gives each model's metrics per stratum of the forecast's turn - the angle between the last
+  course and the true displacement at the horizon: `straight` < 10°, `moderate` < 45°, `turning`
+  (`Experiment.TURN_STRATA`); the predictions hold `turn_deg`. With `max_windows_per_group`, fixed windows - of
+  the test, the evaluations and the validation - hold at most that many of a vessel, drawn by the seed.
+- **Why:** the EnvShip benchmark (Ma et al., arXiv 2606.15240) found dead reckoning ahead of every learned model
+  on straight windows and far behind on turning ones - an average over all windows hides where a correction helps
+  and where it hurts. Windows drawn from all tiles at random came mostly from a few long tracks.
+- **Consequences:**
+  - The turn is computed from the truth: a stratum says how hard a window is, never an input of a model.
+  - Both are off by default, so earlier specifications evaluate as before.
+
+## Correction in the course frame
+
+- **Decided:** 2026-12-09
+- **What:** `DeadReckoningCorrected` and `DeadReckoningGroupHeads` can learn their correction along and across the
+  last course (`correction_frame="course"`, `CourseFrame`), turned into east and north.
+- **Why:** in east and north the same manoeuvre - e.g. a turn to starboard - is a different correction on every
+  heading, which the model has to learn from the course's sine and cosine; forecasts in a frame turned by the
+  heading (EnvShip) need not.
+- **Consequences:** the default stays `"east_north"`: a trained model is rebuilt from its class and parameters
+  and only its weights are loaded, so a default of `"course"` would change the forecasts of earlier runs
+  silently. A window without a course (sine and cosine 0) gets no correction in the course frame.

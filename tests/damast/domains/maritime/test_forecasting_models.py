@@ -133,3 +133,49 @@ def test_dead_reckoning_group_heads_round_trip(tmp_path):
 def test_dead_reckoning_group_heads_need_their_groups_among_the_features(tmp_path):
     with pytest.raises(ValueError, match="needs groups among the features"):
         DeadReckoningGroupHeads(groups=["ml_vessel_group_cargo"], **_arguments(tmp_path))
+
+
+def _on_course(degrees: float, rng: np.random.Generator) -> np.ndarray:
+    """A random window whose last step is on the given course."""
+    window = rng.random((1, 6, len(FEATURES))).astype("float32")
+    window[0, -1, FEATURES.index("ml_cog_sin")] = math.sin(math.radians(degrees))
+    window[0, -1, FEATURES.index("ml_cog_cos")] = math.cos(math.radians(degrees))
+    return window
+
+
+@pytest.mark.parametrize("degrees", [0.0, 90.0, 225.0])
+def test_a_correction_in_the_course_frame_is_along_and_across_the_course(tmp_path, degrees):
+    model = DeadReckoningCorrected(name="drc", body="baseline", units=8, correction_frame="course",
+                                   **_arguments(tmp_path, fixed_gain=True))
+    window = _on_course(degrees, np.random.default_rng(4))
+    before = model.model.predict(window, verbose=0)
+
+    # 1 km ahead and 0.5 km to starboard at every step
+    correction = model.model.get_layer("correction")
+    kernel, bias = correction.get_weights()
+    correction.set_weights([kernel, bias + np.tile([1.0, 0.5], 3).astype("float32")])
+    shift = model.model.predict(window, verbose=0) - before
+
+    course, starboard = math.radians(degrees), math.radians(degrees + 90)
+    expected = [math.sin(course) + 0.5 * math.sin(starboard), math.cos(course) + 0.5 * math.cos(starboard)]
+    np.testing.assert_allclose(shift[0], np.tile(expected, (3, 1)), atol=1e-5)
+
+
+def test_the_course_frame_starts_as_dead_reckoning_and_round_trips(tmp_path):
+    features = [*FEATURES, *GROUPS]
+    window = _grouped_windows(features, np.random.default_rng(5))
+    arguments = _arguments(tmp_path, features=features, fixed_gain=True)
+    reckoning = DeadReckoning(name="dr", **arguments).model.predict(window, verbose=0)
+    model = DeadReckoningGroupHeads(name="drg", groups=GROUPS, units=8, correction_frame="course", **arguments)
+
+    np.testing.assert_allclose(model.model.predict(window, verbose=0), reckoning, rtol=1e-5, atol=1e-6)
+
+    heads = model.model.get_layer("group_heads")
+    heads.set_weights([w + 0.01 for w in heads.get_weights()])
+    path = tmp_path / "drg.keras"
+    model.model.save(path)
+    loaded = keras.models.load_model(path)
+    np.testing.assert_allclose(loaded.predict(window, verbose=0), model.model.predict(window, verbose=0), rtol=1e-5)
+
+    with pytest.raises(ValueError, match="correction_frame must be one of"):
+        DeadReckoningCorrected(correction_frame="north_up", **_arguments(tmp_path))

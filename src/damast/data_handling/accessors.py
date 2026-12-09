@@ -661,7 +661,8 @@ class GroupWindowAccessor(_GroupAccessorBase):
                      max_gap: str | timedelta | float = "5m",
                      max_windows: int | None = None,
                      seed: int | None = None,
-                     segment_breaks: str | None = None) -> pl.DataFrame:
+                     segment_breaks: str | None = None,
+                     max_windows_per_group: int | None = None) -> pl.DataFrame:
         """
         List the non-overlapping windows of the groups, as a pass with ``infinite=False`` uses them.
 
@@ -678,6 +679,8 @@ class GroupWindowAccessor(_GroupAccessorBase):
             whatever was drawn before, e.g. by a training; otherwise by numpy's global generator
         :param segment_breaks: A boolean column marking rows no window may contain, see
             :func:`to_keras_generator`
+        :param max_windows_per_group: If given, at most this many windows of each group, drawn at random before
+            ``max_windows`` - so that a few long tracks do not make up most of the windows
         :return: Dataframe with the group column and ``window_start``, in the type of the timestamp column
         """
         span = self._to_time_units("window", window)
@@ -690,9 +693,16 @@ class GroupWindowAccessor(_GroupAccessorBase):
         segments = self._segments(groups=groups, max_gap=max_gap_units, breaks=segment_breaks)
         segments = segments.filter((pl.col("end") - pl.col("start")) >= span)
         segment_idx, t0 = self._tile(segments=segments, span=span)
+        rng = np.random if seed is None else np.random.default_rng(seed)
+
+        if max_windows_per_group is not None:
+            draws = pl.DataFrame({"__group": segments[self.group_column].gather(segment_idx),
+                                  "__draw": rng.random(len(t0))})
+            selected = np.flatnonzero(draws.select(pl.col("__draw").rank("ordinal").over("__group")
+                                                   <= max_windows_per_group).to_series().to_numpy())
+            segment_idx, t0 = segment_idx[selected], t0[selected]
 
         if max_windows is not None and len(t0) > max_windows:
-            rng = np.random if seed is None else np.random.default_rng(seed)
             selected = np.sort(rng.choice(len(t0), size=max_windows, replace=False))
             segment_idx, t0 = segment_idx[selected], t0[selected]
 

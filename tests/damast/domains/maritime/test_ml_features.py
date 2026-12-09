@@ -18,6 +18,7 @@ from damast.domains.maritime.transformers.features import (
     KinematicsPipeline,
     PositionJump,
     TrackCoordinates,
+    VesselPositionJump,
 )
 
 START = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
@@ -245,3 +246,22 @@ def test_a_position_jump_needs_an_implausible_speed_over_a_real_distance(tmp_pat
 
     # fast over a real distance; not noise of positions seconds apart, a plausible speed or the first row
     assert jumps == [False, True, False, False, False]
+
+
+def test_a_position_jump_by_the_speed_of_the_vessel_group(tmp_path):
+    # 40 kn ~ 74 km/h: too fast for cargo (35) and fishing (25), not for passenger (45) or others (55)
+    frame = pl.DataFrame({
+        "speed": [74.0, 74.0, 74.0, 74.0, 120.0],
+        "delta_distance": [3.0] * 5,
+        "vessel_ship_type": [70, 30, 60, 0, 0],
+    })
+    adf = _adf(frame)
+    adf.metadata["speed"].unit = units.km / units.h
+    adf.metadata["delta_distance"].unit = units.km
+    pipeline = DataProcessingPipeline(name="jumps", base_dir=tmp_path).add("jump", VesselPositionJump())
+
+    jumps = pipeline.transform(df=adf).collect()["position_jump"].to_list()
+
+    assert jumps == [True, True, False, False, True]
+    with pytest.raises(ValueError, match="unknown vessel groups"):
+        VesselPositionJump(group_max_speed_kn={"tanker": 30.0})

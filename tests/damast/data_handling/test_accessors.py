@@ -649,3 +649,22 @@ def test_group_window_accessor_windows_never_contain_a_segment_break(irregular_d
                                        segment_breaks="jump")
     X, _ = next(iter(generator))
     assert X.shape[0] == 50
+
+
+def test_group_window_accessor_tile_windows_at_most_so_many_per_group(irregular_dataframe):
+    gwa = GroupWindowAccessor(irregular_dataframe, group_column="id", timestamp_column="timestamp")
+    tiles = gwa.tile_windows(window=WINDOW, forecast_horizon=HORIZON, max_gap=MAX_GAP)
+
+    capped = gwa.tile_windows(window=WINDOW, forecast_horizon=HORIZON, max_gap=MAX_GAP, max_windows_per_group=3,
+                              seed=1)
+
+    per_group = capped.group_by("id").len()
+    assert per_group["len"].max() == 3
+    assert set(per_group["id"]) == set(tiles["id"])
+    # drawn from the tiles, by the seed alone
+    assert capped.join(tiles, on=["id", "window_start"], how="anti").is_empty()
+    assert capped.equals(gwa.tile_windows(window=WINDOW, forecast_horizon=HORIZON, max_gap=MAX_GAP,
+                                          max_windows_per_group=3, seed=1))
+    # then at most max_windows of them
+    assert gwa.tile_windows(window=WINDOW, forecast_horizon=HORIZON, max_gap=MAX_GAP, max_windows_per_group=3,
+                            max_windows=5, seed=1).height == 5

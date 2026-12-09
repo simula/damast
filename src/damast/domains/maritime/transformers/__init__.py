@@ -9,6 +9,7 @@ from .features import (
     PositionJump,
     Speed,
     TrackCoordinates,
+    VesselPositionJump,
 )
 from .mmsi_pattern_classifier import MMSIPatternClassifier
 
@@ -26,4 +27,5 @@ __all__ = [
     "PositionJump",
     "Speed",
     "TrackCoordinates",
+    "VesselPositionJump",
 ]
