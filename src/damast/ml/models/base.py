@@ -278,6 +278,7 @@ class BaseModel(ABC):
                                      validation_data,
                                      steps=kwargs.get("steps_per_epoch"),
                                      validation_steps=kwargs.get("validation_steps"),
+                                     batch_size=kwargs.get("validation_batch_size"),
                                      save_history=save_history)
             return
 
@@ -345,17 +346,19 @@ class BaseModel(ABC):
                             validation_data: Generator,
                             steps: int | None,
                             validation_steps: int | None,
-                            save_history: bool) -> None:
+                            save_history: bool,
+                            batch_size: int | None = None) -> None:
         """
         Instead of the training of a model without trainable weights, which could not change it: its weights as
         the best checkpoint, and as its history one epoch - its losses and metrics on the training and the
         validation data, as an epoch of :meth:`train` records them.
 
         :param training_data: The training data
-        :param validation_data: The validation data
+        :param validation_data: The validation data - batches, or the inputs and targets of fixed windows
         :param steps: The training batches to evaluate on - all if None
         :param validation_steps: The validation batches to evaluate on - all if None
         :param save_history: Whether to write the history
+        :param batch_size: The batch size of validation data given as inputs and targets
         """
         logger.info(f"{self.__class__.__name__}._evaluate_untrained: {self.name} has no trainable weights - not"
                     f" trained, only evaluated")
@@ -367,7 +370,11 @@ class BaseModel(ABC):
             return
 
         fit = self.model.evaluate(training_data, steps=steps, return_dict=True, verbose=0)
-        validation = self.model.evaluate(validation_data, steps=validation_steps, return_dict=True, verbose=0)
+        if isinstance(validation_data, tuple):
+            # fixed validation windows, as inputs and targets - all of them
+            validation = self.model.evaluate(*validation_data, batch_size=batch_size, return_dict=True, verbose=0)
+        else:
+            validation = self.model.evaluate(validation_data, steps=validation_steps, return_dict=True, verbose=0)
         row = {
             "epoch": 0,
             **fit,

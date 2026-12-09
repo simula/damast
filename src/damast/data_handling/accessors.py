@@ -476,7 +476,8 @@ class GroupWindowAccessor(_GroupAccessorBase):
                            label: str | None = None,
                            classes: list[Any] | None = None,
                            balance_by_label: bool = False,
-                           windows: pl.DataFrame | None = None):
+                           windows: pl.DataFrame | None = None,
+                           segment_breaks: str | None = None):
         """
         Create a batch generator suitable as a Keras datasource.
 
@@ -515,6 +516,8 @@ class GroupWindowAccessor(_GroupAccessorBase):
             (``infinite=True`` only)
         :param windows: The windows of one pass, as :func:`tile_windows` lists them, instead of tiling
             the groups - implies ``infinite=False``
+        :param segment_breaks: A boolean column marking rows no window may contain, e.g. a position jump -
+            they split a group's rows like a gap longer than ``max_gap``
 
         Example:
 
@@ -579,7 +582,7 @@ class GroupWindowAccessor(_GroupAccessorBase):
         if use_label:
             labels = self.group_labels(label=label, classes=classes, groups=groups)
             groups = list(labels)
-        segments = self._segments(groups=groups, max_gap=max_gap_units)
+        segments = self._segments(groups=groups, max_gap=max_gap_units, breaks=segment_breaks)
         valid_segments = segments.filter((pl.col("end") - pl.col("start")) >= span)
         if valid_segments.is_empty():
             longest = (segments["end"] - segments["start"]).max() if not segments.is_empty() else None
@@ -657,7 +660,8 @@ class GroupWindowAccessor(_GroupAccessorBase):
                      forecast_horizon: str | timedelta | float | None = None,
                      max_gap: str | timedelta | float = "5m",
                      max_windows: int | None = None,
-                     seed: int | None = None) -> pl.DataFrame:
+                     seed: int | None = None,
+                     segment_breaks: str | None = None) -> pl.DataFrame:
         """
         List the non-overlapping windows of the groups, as a pass with ``infinite=False`` uses them.
 
@@ -672,6 +676,8 @@ class GroupWindowAccessor(_GroupAccessorBase):
         :param max_windows: If given, at most this many windows, drawn at random and kept in order
         :param seed: If given, the windows are drawn by a generator of their own with this seed - the same windows
             whatever was drawn before, e.g. by a training; otherwise by numpy's global generator
+        :param segment_breaks: A boolean column marking rows no window may contain, see
+            :func:`to_keras_generator`
         :return: Dataframe with the group column and ``window_start``, in the type of the timestamp column
         """
         span = self._to_time_units("window", window)
@@ -681,7 +687,7 @@ class GroupWindowAccessor(_GroupAccessorBase):
 
         if groups is not None:
             groups = self._group_values(groups)
-        segments = self._segments(groups=groups, max_gap=max_gap_units)
+        segments = self._segments(groups=groups, max_gap=max_gap_units, breaks=segment_breaks)
         segments = segments.filter((pl.col("end") - pl.col("start")) >= span)
         segment_idx, t0 = self._tile(segments=segments, span=span)
 
@@ -790,29 +796,73 @@ class GroupWindowAccessor(_GroupAccessorBase):
             raise ValueError(f"{owner}: {name} must be positive, got {value!r}")
         return converted
 
-    def _segments(self, groups: list[Any] | None, max_gap: float) -> pl.DataFrame:
+    def _segments(self, groups: list[Any] | None, max_gap: float, breaks: str | None = None) -> pl.DataFrame:
         """
         Compute the gap-free segments of all groups, i.e. the maximal runs of rows without a
-        gap larger than ``max_gap`` between consecutive rows.
+        gap larger than ``max_gap`` between consecutive rows - and without a row marked in ``breaks``: the
+        group's rows at its time belong to no segment.
 
         :param groups: The groups to consider, or None for all
         :param max_gap: Maximum gap in the physical unit of the timestamp column
+        :param breaks: A boolean column marking rows that split a segment, if any
         :return: Dataframe with the columns ``group_column``, ``start`` and ``end``, sorted by group and start
         """
+        is_break = pl.lit(False) if breaks is None else pl.col(breaks).fill_null(False)
         timestamps = self.df.select(pl.col(self.group_column),
-                                    pl.col(self.timestamp_column).to_physical().alias("__t")).drop_nulls()
+                                    pl.col(self.timestamp_column).to_physical().alias("__t"),
+                                    is_break.alias("__break")).drop_nulls([self.group_column, "__t"])
         if groups is not None:
             timestamps = timestamps.filter(pl.col(self.group_column).is_in(groups))
 
+        split = (pl.col("__t").diff() > max_gap).fill_null(False) | pl.col("__break")
         return (timestamps
+                # a break is one of its time - other rows of the group at that time belong to no segment either
+                .with_columns(pl.col("__break").any().over(self.group_column, "__t"))
                 .sort(self.group_column, "__t")
-                .with_columns(__segment=(pl.col("__t").diff() > max_gap).fill_null(False).cum_sum()
-                              .over(self.group_column))
+                .with_columns(__segment=split.cum_sum().over(self.group_column))
+                .filter(~pl.col("__break"))
                 .group_by(self.group_column, "__segment")
                 .agg(start=pl.col("__t").min(), end=pl.col("__t").max())
                 .drop("__segment")
                 .sort(self.group_column, "start")
                 .collect())
+
+    def spans_break(self,
+                    windows: pl.DataFrame,
+                    segment_breaks: str,
+                    window: str | timedelta | float,
+                    forecast_horizon: str | timedelta | float | None = None) -> pl.Series:
+        """
+        Whether each window contains a row marked in ``segment_breaks`` - e.g. to report the windows of a
+        tiling without breaks apart from those with.
+
+        :param windows: The windows, as :func:`tile_windows` lists them
+        :param segment_breaks: The boolean column marking the rows
+        :param window: Duration of the input window
+        :param forecast_horizon: Duration of the forecast horizon, if any
+        :return: Per window, in their order, whether it contains such a row
+        """
+        span = self._to_time_units("window", window)
+        if forecast_horizon is not None:
+            span += self._to_time_units("forecast_horizon", forecast_horizon)
+
+        group_ids = windows[self.group_column].unique().to_list()
+        marked = (self.df
+                  .filter(pl.col(segment_breaks).fill_null(False) & pl.col(self.group_column).is_in(group_ids))
+                  .select(pl.col(self.group_column), pl.col(self.timestamp_column).to_physical().alias("__t"))
+                  .sort("__t")
+                  .collect())
+        starts = (windows
+                  .select(pl.col(self.group_column), pl.col("window_start").to_physical().alias("__start"))
+                  .with_row_index("__window")
+                  .with_columns(__end=pl.col("__start") + span))
+        # the last marked row up to a window's end - inside it if not before its start
+        # both sides are sorted by their key, which polars cannot check per group
+        last_marked = (starts.sort("__end")
+                       .join_asof(marked, left_on="__end", right_on="__t", by=self.group_column, strategy="backward",
+                                  check_sortedness=False)
+                       .sort("__window"))
+        return (last_marked["__t"] >= last_marked["__start"]).fill_null(False).alias("spans_break")
 
     def _draw_starts(self, segments: pl.DataFrame, span: float, size: int,
                      group_weights: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:

@@ -16,6 +16,7 @@ from damast.domains.maritime.transformers.features import (
     VESSEL_GROUPS,
     KinematicFeatures,
     KinematicsPipeline,
+    PositionJump,
     TrackCoordinates,
 )
 
@@ -225,3 +226,22 @@ def test_each_vessel_is_in_one_group_by_its_most_common_ship_type(tmp_path):
     # a tanker is cargo; 36 (sailing) is no group of its own; no or an unavailable type is 'other'
     assert group == {1: "cargo", 2: "other", 3: "other", 4: "other"}
     assert out.select(VESSEL_GROUP_FEATURES).sum_horizontal().to_list() == [1.0] * frame.height
+
+
+def test_a_position_jump_needs_an_implausible_speed_over_a_real_distance(tmp_path):
+    frame = pl.DataFrame({
+        # km/h: 30 kn ~ 56, 50 kn ~ 93
+        "speed": [20.0, 400.0, 400.0, 90.0, None],
+        "delta_distance": [0.3, 3.0, 0.1, 5.0, None],
+    })
+    pipeline = DataProcessingPipeline(name="jumps", base_dir=tmp_path).add(
+        "jump", PositionJump(max_speed_kn=50.0, min_distance_km=0.5))
+
+    adf = _adf(frame)
+    adf.metadata["speed"].unit = units.km / units.h
+    adf.metadata["delta_distance"].unit = units.km
+
+    jumps = pipeline.transform(df=adf).collect()["position_jump"].to_list()
+
+    # fast over a real distance; not noise of positions seconds apart, a plausible speed or the first row
+    assert jumps == [False, True, False, False, False]

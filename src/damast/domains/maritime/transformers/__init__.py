@@ -6,6 +6,7 @@ from .features import (
     Heading,
     KinematicFeatures,
     KinematicsPipeline,
+    PositionJump,
     Speed,
     TrackCoordinates,
 )
@@ -22,6 +23,7 @@ __all__ = [
     "KinematicFeatures",
     "KinematicsPipeline",
     "MMSIPatternClassifier",
+    "PositionJump",
     "Speed",
     "TrackCoordinates",
 ]

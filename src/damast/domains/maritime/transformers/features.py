@@ -30,6 +30,7 @@ __all__ = [
     "KinematicsPipeline",
     "MOTION_FEATURES",
     "NAV_STATUS_FEATURES",
+    "PositionJump",
     "VESSEL_GROUPS",
     "VESSEL_GROUP_FEATURES",
     "Speed",
@@ -525,6 +526,41 @@ class CappedGap(PipelineElement):
             counted.alias(self.get_name("capped_delta_time")),
             (pl.col(delta_distance) * counted / pl.col(delta_time)).alias(self.get_name("capped_delta_distance")),
         )
+        return df
+
+
+class PositionJump(PipelineElement):
+    """
+    Whether a row's position jumped from the previous one: farther than a vessel can go in the time between them
+    - an implied speed above ``max_speed_kn`` - over at least ``min_distance_km``, so that the noise of positions
+    reported seconds apart does not count. A wrong position, or another vessel under the same MMSI, then marks
+    the rows around it, e.g. as a task's segment breaks, which no window spans.
+
+    :param max_speed_kn: Highest plausible speed, in knots
+    :param min_distance_km: Shortest distance that counts as a jump, in km
+    """
+
+    LOCALITY: ClassVar[str | None] = PipelineElement.ROW_WISE
+
+    #: Kilometres per hour of one knot
+    KMH_PER_KN: ClassVar[float] = 1.852
+
+    max_speed_kn: float
+    min_distance_km: float
+
+    def __init__(self, max_speed_kn: float = 50.0, min_distance_km: float = 0.5):
+        self.max_speed_kn = max_speed_kn
+        self.min_distance_km = min_distance_km
+
+    @damast.core.describe("Whether a position jumped from the previous one")
+    @damast.core.input({"speed": {"unit": "km / h"}, "delta_distance": {"unit": "km"}})
+    @damast.core.output({"position_jump": {"representation_type": bool}})
+    def transform(self, df: AnnotatedDataFrame) -> AnnotatedDataFrame:
+        speed, delta_distance = self.get_name("speed"), self.get_name("delta_distance")
+        jump = ((pl.col(speed) > self.max_speed_kn * self.KMH_PER_KN)
+                & (pl.col(delta_distance) > self.min_distance_km)).fill_null(False)
+
+        df.lazyframe = df.lazyframe.with_columns(jump.alias(self.get_name("position_jump")))
         return df
 
 

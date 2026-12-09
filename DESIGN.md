@@ -82,3 +82,35 @@ commits, not here.
   history.
 - **Why:** training cannot change it; its epochs only waited for early stopping.
 - **Consequences:** comparisons that read a reference's history keep working.
+
+## Fixed validation windows
+
+- **Decided:** 2026-12-09
+- **What:** a window task's training validates every epoch on the same windows: `validation_steps` batches of
+  windows of the validation vessels, drawn once by the experiment's seed (`Experiment.validation_data`) and the
+  same for every model. Other tasks keep drawn batches.
+- **Why:** validation windows drawn anew each epoch made the validation loss vary by about ±8 % with the model
+  unchanged (eX3 run 2026-12-08). Early stopping, the learning-rate schedule and the best checkpoint then
+  followed the windows drawn, not the model.
+- **Consequences:**
+  - A change of the validation loss is a change of the model. Models of one run are compared on the same
+    windows.
+  - The windows are held in memory as arrays: `validation_steps × batch_size` windows (e.g. 50 × 64 windows of
+    a few hundred floats are a few MB). `validation_steps=None` takes all windows of the validation vessels.
+  - A classification validates on the windows' own class mix, no longer balanced by label.
+
+## Segment breaks
+
+- **Decided:** 2026-12-09
+- **What:** a `TemporalForecastTask` can name a boolean column of rows no training or validation window may
+  contain (`segment_breaks`), e.g. a position jump (`PositionJump`: an implied speed above `max_speed_kn` over at
+  least `min_distance_km`). A break splits a vessel's rows like a gap longer than `max_gap`; the vessel's rows
+  at its time belong to no window. The test is evaluated on all windows: the predictions mark the windows with a
+  break (`spans_break`), and each model's result holds its metrics on the others (`without_breaks`).
+- **Why:** the eX3 run's errors reach 310 km for dead reckoning: a wrong position or two vessels under one MMSI.
+  In training such windows dominate a squared loss and teach nothing a model can learn. Left out of the test
+  silently, they would hide how a model does on the data as it is.
+- **Consequences:**
+  - The break column is part of the task (and of `columns`), so it is kept in the features, recorded in the
+    specification and used again by a rerun.
+  - The test's headline metrics stay those of all windows, comparable with runs without breaks.

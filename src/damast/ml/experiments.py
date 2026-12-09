@@ -264,6 +264,8 @@ class TemporalForecastTask(ForecastTask):
         so that no input looks ahead of its grid point
     :param target_reference: ``"absolute"`` for the targets as they are, ``"last_input"`` for their change
         since the end of the input window - e.g. a displacement from cumulative track coordinates
+    :param segment_breaks: A boolean column of the pipeline's result marking rows no training or validation
+        window may contain, e.g. a position jump - the test reports the windows without them apart
     """
     timestamp_column: str
     window: str | float
@@ -271,6 +273,7 @@ class TemporalForecastTask(ForecastTask):
     max_gap: str | float
     step_features: list[str] | None
     target_reference: str
+    segment_breaks: str | None
 
     FIELDS: ClassVar[tuple[str, ...]] = (
         *ForecastTask.FIELDS,
@@ -280,6 +283,7 @@ class TemporalForecastTask(ForecastTask):
         "max_gap",
         "step_features",
         "target_reference",
+        "segment_breaks",
     )
 
     def __init__(self, *,
@@ -289,10 +293,12 @@ class TemporalForecastTask(ForecastTask):
                  max_gap: str | float,
                  step_features: list[str] | None = None,
                  target_reference: str = "absolute",
+                 segment_breaks: str | None = None,
                  **kwargs):
         super().__init__(**kwargs)
         self.step_features = step_features
         self.target_reference = target_reference
+        self.segment_breaks = segment_breaks
 
         for name, value in [("window", window), ("forecast_horizon", forecast_horizon), ("max_gap", max_gap)]:
             if isinstance(value, datetime.timedelta):
@@ -306,8 +312,10 @@ class TemporalForecastTask(ForecastTask):
 
     @property
     def columns(self) -> list[str]:
-        """The columns of the pipeline's result the task reads: its group, time, features and targets."""
-        return list(dict.fromkeys([self.group_column, self.timestamp_column, *self.features, *self.targets]))
+        """The columns of the pipeline's result the task reads: its group, time, features, targets and breaks."""
+        breaks = [] if self.segment_breaks is None else [self.segment_breaks]
+        return list(dict.fromkeys([self.group_column, self.timestamp_column, *self.features, *self.targets,
+                                   *breaks]))
 
 
 class ClassificationTask(LearningTask):
@@ -1179,6 +1187,7 @@ class Experiment:
                                           max_gap=task.max_gap,
                                           step_columns=task.step_features,
                                           target_reference=task.target_reference,
+                                          segment_breaks=task.segment_breaks,
                                           batch_size=self._batch_size,
                                           infinite=infinite,
                                           windows=windows)
@@ -1197,12 +1206,41 @@ class Experiment:
                 f"{self.__class__.__name__}.create_generator: Sorry, but there is currently no support "
                 f"implemented for {self.learning_task.__class__.__name__}")
 
+    def validation_data(self,
+                        adf: AnnotatedDataFrame,
+                        group: str,
+                        group_ids: list[Any]) -> Sequence | tuple[np.ndarray, np.ndarray]:
+        """
+        The data each epoch of a training is validated on: for a window task the same windows in every epoch and
+        for every model - drawn once by the experiment's seed, without the task's segment breaks - so that a
+        change of the validation loss is one of the model, not of the windows drawn. Otherwise drawn batches.
+
+        :param adf: The dataframe with the features
+        :param group: Column identifying a group
+        :param group_ids: The validation groups
+        :return: The windows' inputs and targets - as many as ``validation_steps`` batches, all if None - or a
+            generator of batches
+        """
+        if not isinstance(self.learning_task, _WINDOW_TASKS):
+            return self.create_generator(adf, group, group_ids)
+
+        steps = self.learning_task.training_parameters.validation_steps
+        windows = self.evaluation_windows(adf, group, group_ids,
+                                          max_windows=None if steps is None else steps * self._batch_size,
+                                          seed=self.seed,
+                                          segment_breaks=True)
+        batches = list(self.create_generator(adf, group=group, group_ids=group_ids, infinite=False, windows=windows))
+        logger.info(f"{self.__class__.__name__}.validation_data: {windows.height} windows of"
+                    f" {windows[group].n_unique()} groups")
+        return np.concatenate([X for X, _ in batches]), np.concatenate([y for _, y in batches])
+
     def evaluation_windows(self,
                            adf: AnnotatedDataFrame,
                            group: str,
                            group_ids: list[Any] | None,
                            max_windows: int | None = None,
-                           seed: int | None = None) -> pl.DataFrame:
+                           seed: int | None = None,
+                           segment_breaks: bool = False) -> pl.DataFrame:
         """
         The fixed, non-overlapping windows an evaluation of a window task passes over.
 
@@ -1211,6 +1249,8 @@ class Experiment:
         :param group_ids: The groups to evaluate on, all if None
         :param max_windows: If given, at most this many windows, drawn at random
         :param seed: If given, the seed of that draw alone - the same windows whatever was drawn before
+        :param segment_breaks: Whether the windows leave out the task's segment breaks, as the training does -
+            otherwise all windows of the data
         :return: The windows, see :func:`damast.data_handling.accessors.GroupWindowAccessor.tile_windows`
         """
         task = self.learning_task
@@ -1228,7 +1268,8 @@ class Experiment:
         else:
             horizon = task.forecast_horizon
         return gwa.tile_windows(groups=group_ids, window=task.window, forecast_horizon=horizon,
-                                max_gap=task.max_gap, max_windows=max_windows, seed=seed)
+                                max_gap=task.max_gap, max_windows=max_windows, seed=seed,
+                                segment_breaks=getattr(task, "segment_breaks", None) if segment_breaks else None)
 
     def instantiate_model(self,
                           model_instance_description: ModelInstanceDescription,
@@ -1260,7 +1301,7 @@ class Experiment:
     def train(self,
               model_instance_description: ModelInstanceDescription,
               train_generator: Sequence,
-              validate_generator: Sequence,
+              validate_generator: Sequence | tuple[np.ndarray, np.ndarray],
               output_dir: Path,
               suffix: str = "",
               parameters: TrainingParameters | None = None) -> BaseModel:
@@ -1269,7 +1310,8 @@ class Experiment:
         :param suffix: allow to add a training specific suffix to the output folder (otherwise) only the model class name will be used, so only the last training would be kept
         :param model_instance_description: The model instance description for the model that should be trained
         :param train_generator: Generator providing data from training set
-        :param validate_generator: Generator providing data from validation set
+        :param validate_generator: Generator providing data from validation set - or its inputs and targets,
+            as :meth:`validation_data` gives them, validated on in full every epoch
         :param output_dir: Directory where the model training log, etc. should go
         :param parameters: The parameters of the training, the defaults of :class:`TrainingParameters` if None
 
@@ -1294,12 +1336,17 @@ class Experiment:
                     metrics=metrics,
                     optimizer=keras.optimizers.get({"class_name": parameters.optimizer, "config": config}))
 
+        # fixed validation windows are validated on in full, in batches of the training's size
+        fixed = isinstance(validate_generator, tuple)
+        validation = {"validation_batch_size": self._batch_size} if fixed else {}
+
         # Train model
         model.train(training_data=train_generator,
                     validation_data=validate_generator,
                     epochs=parameters.epochs,
                     steps_per_epoch=parameters.steps_per_epoch,
-                    validation_steps=parameters.validation_steps,
+                    validation_steps=None if fixed else parameters.validation_steps,
+                    **validation,
                     patience=parameters.patience,
                     min_delta=parameters.min_delta,
                     reduce_lr_patience=parameters.reduce_lr_patience,
@@ -1361,7 +1408,9 @@ class Experiment:
         predictions have the standard deviations as ``predicted_std_<target>_<step>``. With a
         :attr:`reference_model` each forecast model also gets its ``skill`` relative to it. With
         :attr:`evaluation_groups`, each model's ``groups`` hold the same per group - its windows, metrics and
-        skill - for the windows whose last input step is in the group.
+        skill - for the windows whose last input step is in the group. With the task's ``segment_breaks``, the
+        predictions mark the windows that contain one (``spans_break``), and each model's ``without_breaks``
+        holds its windows, metrics and skill on the others - the windows a training draws from.
 
         :param models: The trained models
         :param adf: The dataframe with the features
@@ -1373,6 +1422,7 @@ class Experiment:
         """
         group_ids = windows[group].unique().to_list()
         is_forecast = not isinstance(self.learning_task, ClassificationTask)
+        spans_break = self._spans_break(adf, group, windows)
         results = {}
         evaluated = {}
         for model in models:
@@ -1392,19 +1442,43 @@ class Experiment:
             directory.mkdir(parents=True, exist_ok=True)
 
             std = None if log_variance is None else np.exp(log_variance / 2)
-            self._predictions_frame(windows, y_true, y_pred, last_inputs, std).write_parquet(
-                directory / f"predictions-{dataset_label}.parquet")
+            predictions = self._predictions_frame(windows, y_true, y_pred, last_inputs, std)
+            if spans_break is not None:
+                predictions = predictions.with_columns(spans_break)
+            predictions.write_parquet(directory / f"predictions-{dataset_label}.parquet")
 
             results[model.name] = self._window_results(y_true, y_pred, log_variance)
             evaluated[model.name] = (y_true, y_pred, log_variance, last_inputs)
 
         self._add_skill(results, is_forecast)
 
+        if spans_break is not None:
+            keep = ~spans_break.to_numpy()
+            without_breaks = {name: self._window_results(y_true[keep], y_pred[keep],
+                                                         None if log_variance is None else log_variance[keep])
+                              for name, (y_true, y_pred, log_variance, _) in evaluated.items()}
+            self._add_skill(without_breaks, is_forecast)
+            for name, result in without_breaks.items():
+                results[name]["without_breaks"] = result
+
         if self.evaluation_groups:
             for name, groups in self.group_results(evaluated, is_forecast).items():
                 results[name]["groups"] = groups
 
         return results
+
+    def _spans_break(self, adf: AnnotatedDataFrame, group: str, windows: pl.DataFrame) -> pl.Series | None:
+        """Per window whether it contains one of the task's segment breaks - None without them."""
+        task = self.learning_task
+        breaks = getattr(task, "segment_breaks", None)
+        if breaks is None:
+            return None
+
+        gwa = GroupWindowAccessor(df=adf, group_column=group, timestamp_column=task.timestamp_column)
+        spans = gwa.spans_break(windows, breaks, window=task.window, forecast_horizon=task.forecast_horizon)
+        logger.info(f"{self.__class__.__name__}.evaluate_on_windows: {int(spans.sum())} of {len(spans)} windows"
+                    f" contain a segment break ({breaks})")
+        return spans
 
     def _add_skill(self, results: dict[str, dict[str, Any]], is_forecast: bool) -> None:
         """Add each forecast model's skill relative to :attr:`reference_model` to its results, if there is one."""
@@ -1667,10 +1741,10 @@ class Experiment:
         features = self.features_stage(adf, run_dir=experiment_dir, input_key=input_stage.key)
         train_group, test_group, validate_group = self._split_groups(features, experiment_dir)
 
+        validation = self.validation_data(features, group_column, validate_group)
         self._trained_models = [self.train(model_instance_description=description,
                                            train_generator=self.create_generator(features, group_column, train_group),
-                                           validate_generator=self.create_generator(features, group_column,
-                                                                                    validate_group),
+                                           validate_generator=validation,
                                            output_dir=experiment_dir,
                                            suffix=self.model_suffix,
                                            parameters=self.learning_task.training_parameters)

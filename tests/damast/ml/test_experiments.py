@@ -28,7 +28,8 @@ from damast.ml.experiments import (
     TemporalForecastTask,
     TrainingParameters,
 )
-from damast.ml.models.base import BaseModel
+from damast.data_handling.accessors import GroupWindowAccessor
+from damast.ml.models.base import HISTORY_FILENAME, BaseModel
 
 os.environ["COLUMNS"] = '120'
 
@@ -1101,3 +1102,88 @@ def test_a_run_evaluates_its_models_on_other_data_after_the_test(tmp_path):
                    evaluations=[DatasetEvaluation(label="a", input_data=[str(other)])] * 2)
     with pytest.raises(ValueError, match="must name a directory"):
         DatasetEvaluation(label="a/b", input_data=[str(other)])
+
+
+def _jump_dataset(path: Path) -> Path:
+    """The temporal test data with a boolean column marking every 40th row of each vessel as a position jump."""
+    spec = copy.deepcopy(AISTestDataSpec)
+    for column in spec["columns"]:
+        if column["name"] == "date_time_utc":
+            column["representation_type"] = "datetime"
+    spec["columns"].append({"name": "jump", "is_optional": False, "representation_type": "bool"})
+    data = (AISTestData(200).dataframe
+            .with_columns(pl.col("date_time_utc").str.to_datetime())
+            .sort("mmsi", "date_time_utc")
+            .with_columns(jump=(pl.int_range(pl.len()).over("mmsi") % 40 == 20)))
+    adf = AnnotatedDataFrame(dataframe=data, metadata=MetaData.from_dict(data=spec))
+    adf.export(filename=path)
+    return path
+
+
+def _window_forecast(tmp_path, models, training_parameters, **kwargs):
+    from damast.domains.maritime.transformers import TrackCoordinates
+
+    pipeline = DataProcessingPipeline(name="tracks", base_dir=tmp_path) \
+        .add("track", TrackCoordinates(), name_mappings={"group": "mmsi", "sort": "date_time_utc"})
+    targets = ["track_east_km", "track_north_km"]
+    return TemporalForecastTask(
+        label="forecast", pipeline=pipeline, features=targets, targets=targets, models=models,
+        group_column="mmsi", timestamp_column="date_time_utc",
+        window="10m", sequence_length=5, forecast_horizon="4m", forecast_length=2,
+        max_gap="5m", target_reference="last_input", training_parameters=training_parameters, **kwargs)
+
+
+def test_each_epoch_is_validated_on_the_same_windows(tmp_path):
+    """A model that does not change - learning rate 0 - has the same validation loss in every epoch."""
+    from damast.ml.models.sequence import Baseline as SequenceBaseline
+
+    task = _window_forecast(tmp_path,
+                            models=[ModelInstanceDescription(SequenceBaseline, {"forecast_length": 2})],
+                            training_parameters=TrainingParameters(epochs=3, steps_per_epoch=2, validation_steps=2,
+                                                                   learning_rate=0.0, patience=10))
+    experiment = Experiment(learning_task=task, input_data=_temporal_dataset(tmp_path / "data.parquet"),
+                            output_directory=tmp_path / "runs", batch_size=8, evaluation_steps=None, seed=7)
+
+    report = Path(experiment.run())
+
+    history = pl.read_csv(report.parent / "Baseline-forecast" / HISTORY_FILENAME)
+    assert history.height == 3
+    assert history["val_loss"].n_unique() == 1
+
+    # drawn by the seed: the same windows again
+    features = AnnotatedDataFrame.from_file(report.parent / Experiment.FEATURES_FILENAME)
+    validate = pl.read_parquet(report.parent / Experiment.GROUPS_FILENAME).filter(pl.col("partition") == "validate")
+    X, y = experiment.validation_data(features, "mmsi", validate["mmsi"].to_list())
+    again, _ = experiment.validation_data(features, "mmsi", validate["mmsi"].to_list())
+    assert X.shape[0] == 2 * 8 and np.array_equal(X, again)
+
+
+def test_segment_breaks_stay_out_of_training_and_are_reported_apart_in_the_test(tmp_path):
+    from damast.ml.models.baselines import ConstantPosition
+
+    task = _window_forecast(tmp_path,
+                            models=[ModelInstanceDescription(ConstantPosition, {"forecast_length": 2})],
+                            training_parameters=TrainingParameters(epochs=1, steps_per_epoch=1, validation_steps=1),
+                            segment_breaks="jump")
+    assert "jump" in task.columns
+    experiment = Experiment(learning_task=task, input_data=_jump_dataset(tmp_path / "data.parquet"),
+                            output_directory=tmp_path / "runs", batch_size=8, evaluation_steps=None, seed=7,
+                            reference_model="ConstantPosition", max_evaluation_windows=200)
+
+    report = Path(experiment.run())
+
+    result = yaml.safe_load(report.read_text())["evaluation"]["ConstantPosition-forecast"]
+    predictions = pl.read_parquet(report.parent / "ConstantPosition-forecast" / "predictions-test.parquet")
+    spanning = int(predictions["spans_break"].sum())
+    assert 0 < spanning < result["windows"]
+    assert result["without_breaks"]["windows"] == result["windows"] - spanning
+    assert result["without_breaks"]["skill"]["ade"] == 0.0
+    # the task states its breaks, so a rerun from the report keeps them
+    assert Experiment.from_file(report).learning_task.segment_breaks == "jump"
+
+    # the windows a training draws from leave the breaks out
+    features = AnnotatedDataFrame.from_file(report.parent / Experiment.FEATURES_FILENAME)
+    validate = pl.read_parquet(report.parent / Experiment.GROUPS_FILENAME)["mmsi"].to_list()
+    windows = experiment.evaluation_windows(features, "mmsi", validate, segment_breaks=True)
+    gwa = GroupWindowAccessor(features, group_column="mmsi", timestamp_column="date_time_utc")
+    assert not gwa.spans_break(windows, "jump", window="10m", forecast_horizon="4m").any()
