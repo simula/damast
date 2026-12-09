@@ -4,7 +4,8 @@ A selection of an `AISDataLake` as the data of an experiment - referenced, not c
 `AISLakeInput.from_lake` takes the files of sources and days directly from the lake's directories - optionally
 only some vessels, and only the rows a filter keeps. It needs no index: the filters are applied lazily, and
 polars skips the row groups they rule out (for vessels: in files sorted by MMSI, see
-`AISDataLake.ensure_sorted`). `AISLakeInput.from_selection` resolves a `VesselSelection` with an
+`AISDataLake.ensure_sorted`, of sources whose ``timestamp_format`` is mapped). The files are read one scan
+each, or up to `AISLakeInput.FILES_PER_SCAN` of a source in one - see DESIGN.md, "Reading a lake input". `AISLakeInput.from_selection` resolves a `VesselSelection` with an
 `AISVesselIndex` instead - for selections by an attribute of a vessel, e.g. its ship type or an area.
 
 Either records each file's checksum, the lake's mapping digest and each source's dataset annotations (e.g.
@@ -84,6 +85,13 @@ class AISLakeInput(DataInput):
 
     #: Name of the checksum cache :meth:`from_selection` keeps next to the index
     CHECKSUM_CACHE_FILENAME: ClassVar[str] = "checksums.parquet"
+
+    #: Column of the file a row was read from, while a scan of several files filters each by its own vessels
+    FILE_COLUMN: ClassVar[str] = "__file"
+
+    #: Most files one scan reads - more give fewer scans in a plan, e.g. should polars run out of threads for one
+    #: per file, but take memory: about 0.5 GB per further file of a scan of the test lake (see DESIGN.md)
+    FILES_PER_SCAN: ClassVar[int] = 1
 
     #: Units of the canonical columns, which the metadata of :meth:`load` declares
     UNITS: ClassVar[dict[str, str]] = {
@@ -321,23 +329,8 @@ class AISLakeInput(DataInput):
             if mapping_changed:
                 self.mismatches.insert(0, f"{AISDataLake.SOURCE_MAPPING_FILENAME}: changed")
 
-        frames = []
-        for checksum in self.checksums:
-            frame = lake.scan_source(checksum.source, [self.lake / checksum.path], columns=self.columns)
-
-            # e.g. aisdk reports the navigational status and ship type as text
-            frame = AISDecoder.with_codes(frame)
-
-            # per file the vessels an index found in it, otherwise those selected
-            vessels = self.mmsis.get(checksum.path, self.selection.mmsis)
-            if vessels is not None:
-                frame = frame.filter(pl.col("mmsi").cast(pl.Int64, strict=False).is_in(list(vessels)))
-
-            frame = frame.with_columns(pl.lit(checksum.source).alias("source"))
-            if self.where is not None:
-                frame = frame.filter(pl.sql_expr(self.where))
-
-            frames.append(frame)
+        frames = [self._scan(lake, checksums[0].source, checksums) for checksums in self._scan_groups()]
+        logger.debug(f"{self.__class__.__name__}.load: {len(self.checksums)} files in {len(frames)} scans")
 
         lazyframe = pl.concat(frames, how="diagonal_relaxed").sort(SORT_COLUMNS)
         schema = lazyframe.collect_schema()
@@ -345,6 +338,78 @@ class AISLakeInput(DataInput):
                                      for name, dtype in schema.items()])
 
         return AnnotatedDataFrame(lazyframe, metadata=metadata)
+
+    def _vessels(self, checksum: LakeFileChecksum) -> tuple[int, ...] | None:
+        """The vessels to read from a file: those an index found in it, otherwise those selected - all if None."""
+        vessels = self.mmsis.get(checksum.path, self.selection.mmsis)
+        return None if vessels is None else tuple(vessels)
+
+    def _scan_groups(self) -> list[list[LakeFileChecksum]]:
+        """
+        The recorded files, grouped into what one scan can read: per source - each has its own mapping - and
+        schema - a scan of several files needs one - the files with a vessel list apart from those read whole, at
+        most :attr:`FILES_PER_SCAN` in a group.
+
+        :return: The groups, each in the recorded order
+        """
+        groups = {}
+        for checksum in self.checksums:
+            schema = pl.read_parquet_schema(self.lake / checksum.path)
+            key = (checksum.source,
+                   tuple((name, str(dtype)) for name, dtype in schema.items()),
+                   self._vessels(checksum) is not None)
+            groups.setdefault(key, []).append(checksum)
+
+        size = self.FILES_PER_SCAN
+        return [files[start:start + size] for files in groups.values() for start in range(0, len(files), size)]
+
+    def _scan(self, lake: AISDataLake, source: str, checksums: list[LakeFileChecksum]) -> pl.LazyFrame:
+        """
+        Files of one source and schema as one scan - with their vessels, the rows :attr:`where` keeps, and the
+        ``source`` column.
+
+        Files with different vessel lists - those an index found in each - are filtered by all their vessels
+        first, which the scan uses to skip row groups, and then each by its own, by a semi-join on the file.
+
+        :param lake: The lake
+        :param source: The files' source
+        :param checksums: The files, of one group of :meth:`_scan_groups`
+        :return: The rows
+        """
+        files = [self.lake / checksum.path for checksum in checksums]
+        vessels = [self._vessels(checksum) for checksum in checksums]
+        per_file = len(set(vessels)) > 1
+
+        frame = lake.scan_source(source,
+                                 files,
+                                 columns=self.columns,
+                                 include_file_paths=self.FILE_COLUMN if per_file else None)
+
+        # e.g. aisdk reports the navigational status and ship type as text
+        frame = AISDecoder.with_codes(frame)
+
+        mmsi = pl.col("mmsi").cast(pl.Int64, strict=False)
+        if vessels[0] is not None:
+            union = sorted({vessel for file_vessels in vessels for vessel in file_vessels})
+            frame = frame.filter(mmsi.is_in(union))
+
+        if per_file:
+            paths = pl.Enum([str(file) for file in files])
+            pairs = pl.LazyFrame({self.FILE_COLUMN: [str(file)
+                                                     for file, file_vessels in zip(files, vessels, strict=True)
+                                                     for _ in file_vessels],
+                                  "mmsi": [vessel for file_vessels in vessels for vessel in file_vessels]},
+                                 schema={self.FILE_COLUMN: paths, "mmsi": pl.Int64})
+            frame = (frame.with_columns(pl.col(self.FILE_COLUMN).cast(paths))
+                     .join(pairs, left_on=[pl.col(self.FILE_COLUMN), mmsi], right_on=[self.FILE_COLUMN, "mmsi"],
+                           how="semi")
+                     .drop(self.FILE_COLUMN))
+
+        frame = frame.with_columns(pl.lit(source).alias("source"))
+        if self.where is not None:
+            frame = frame.filter(pl.sql_expr(self.where))
+
+        return frame
 
     def to_dict(self) -> dict[str, Any]:
         """

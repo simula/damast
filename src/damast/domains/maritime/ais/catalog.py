@@ -445,10 +445,17 @@ class AISDataLake:
                     if file.is_file():
                         yield source, day, file
 
-    def scan_source(self, source: str, files: list[Path], columns: list[str] | None = None) -> pl.LazyFrame:
+    def scan_source(self,
+                    source: str,
+                    files: list[Path],
+                    columns: list[str] | None = None,
+                    include_file_paths: str | None = None) -> pl.LazyFrame:
         """The files of one source in the canonical schema: renamed, the
-        timestamp parsed to a naive UTC datetime and scale applied. columns:
-        the canonical columns to keep (all mapped ones if None).
+        timestamp parsed to a naive UTC datetime and scale applied - as one
+        scan of all files, which must share their schema. columns: the
+        canonical columns to keep (all mapped ones if None).
+        include_file_paths: if given, a column of this name holds each row's
+        file, as given.
 
         :raises ValueError: if the mapping file has no entry for the source
         """
@@ -457,7 +464,11 @@ class AISDataLake:
             raise ValueError(f"AISDataLake: could not find source={source!r} in mapping file")
 
         wanted = [c for c in (columns or CANONICAL_AIS_SCHEMA) if c in mapping.columns]
-        lf = pl.scan_parquet(files).select([pl.col(mapping.columns[c]).alias(c) for c in wanted])
+        selected = [pl.col(mapping.columns[c]).alias(c) for c in wanted]
+        if include_file_paths is not None:
+            selected.append(pl.col(include_file_paths))
+
+        lf = pl.scan_parquet(files, include_file_paths=include_file_paths).select(selected)
 
         if "timestamp" in wanted:
             lf = Time.with_naive_utc(lf, "timestamp", mapping.timestamp_format)

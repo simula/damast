@@ -658,3 +658,135 @@ def test_an_experiments_specification_states_the_selection_its_report_the_files(
 
     # the specification runs again, taking the files anew
     assert Path(spec.run()).parent != report.parent
+
+
+# --- reading: scans of up to FILES_PER_SCAN files of a source and schema
+
+MAPPING_WITH_FORMAT = """
+aisdk:
+  timestamp_format: "%d/%m/%Y %H:%M:%S"
+  columns:
+    mmsi: MMSI
+    timestamp: '# Timestamp'
+    latitude: Latitude
+    longitude: Longitude
+barentswatch:
+  timestamp_format: "%Y-%m-%dT%H:%M:%S%.f%:z"
+  columns:
+    mmsi: mmsi
+    timestamp: msgtime
+    latitude: latitude
+    longitude: longitude
+"""
+
+
+@pytest.fixture
+def days_lake(tmp_path) -> Path:
+    """Three days of aisdk and two of barentswatch, with the timestamps' formats mapped."""
+    base = tmp_path / "days-lake"
+    for day in (1, 2, 3):
+        _write(base, "aisdk", dt.date(2026, 6, day), _aisdk_day(day))
+
+    for day in (2, 3):
+        _write(base, "barentswatch", dt.date(2026, 6, day), pl.DataFrame({
+            "mmsi": [111, 444],
+            "msgtime": [f"2026-06-0{day}T13:00:00Z"] * 2,
+            "latitude": [56.0, 70.0],
+            "longitude": [11.0, 20.0],
+        }))
+
+    (base / "source-mapping.yaml").write_text(MAPPING_WITH_FORMAT)
+    return base
+
+
+def _count_scans(monkeypatch) -> list:
+    """The files of each AISDataLake.scan_source from now on."""
+    scans = []
+    original = AISDataLake.scan_source
+
+    def scan_source(self, source, files, *args, **kwargs):
+        scans.append((source, list(files)))
+        return original(self, source, files, *args, **kwargs)
+
+    monkeypatch.setattr(AISDataLake, "scan_source", scan_source)
+    return scans
+
+
+@pytest.mark.parametrize("files_per_scan, scanned", [
+    (1, [("aisdk", 1), ("aisdk", 1), ("aisdk", 1), ("barentswatch", 1), ("barentswatch", 1)]),
+    (2, [("aisdk", 2), ("aisdk", 1), ("barentswatch", 2)]),
+    (8, [("aisdk", 3), ("barentswatch", 2)]),
+])
+def test_an_input_reads_the_files_of_a_source_in_scans_of_at_most_files_per_scan(days_lake, monkeypatch,
+                                                                                  files_per_scan, scanned):
+    monkeypatch.setattr(AISLakeInput, "FILES_PER_SCAN", files_per_scan)
+    lake = AISDataLake(days_lake)
+    data_input = AISLakeInput.from_lake(lake)
+    scans = _count_scans(monkeypatch)
+
+    frame = data_input.load().collect()
+
+    assert [(source, len(files)) for source, files in scans] == scanned
+    # the rows of each day read on its own
+    days = [AISLakeInput.from_lake(lake, sources=[source], date_from=day, date_to=day).load().collect()
+            for source, day in [("aisdk", dt.date(2026, 6, d)) for d in (1, 2, 3)]
+            + [("barentswatch", dt.date(2026, 6, d)) for d in (2, 3)]]
+    expected = pl.concat(days, how="diagonal_relaxed")
+    columns = frame.columns
+    assert frame.sort(columns).equals(expected.select(columns).sort(columns))
+
+
+@pytest.mark.parametrize("files_per_scan", [1, 8])
+def test_files_of_a_source_with_their_own_vessels_keep_them(days_lake, monkeypatch, files_per_scan):
+    monkeypatch.setattr(AISLakeInput, "FILES_PER_SCAN", files_per_scan)
+    lake = AISDataLake(days_lake)
+    description = AISLakeInput.from_lake(lake, sources=["aisdk"]).describe()
+    paths = [file["path"] for file in description["files"]]
+    # e.g. as an index found them: per file the vessels in an area on that day
+    description["mmsis"] = {paths[0]: [111], paths[1]: [222], paths[2]: [111, 333]}
+    data_input = DataInput.create(description)
+
+    frame = data_input.load().collect()
+
+    assert frame.select("mmsi", pl.col("timestamp").dt.day()).rows() == [
+        (111, 1),
+        (111, 1),
+        (111, 3),
+        (111, 3),
+        (222, 2),
+        (333, 3),
+    ]
+    assert "__file" not in frame.columns
+
+
+def test_files_of_a_source_with_different_schemas_are_scanned_apart(days_lake, monkeypatch):
+    # a day whose latitude was written as 32-bit floats
+    _write(days_lake, "aisdk", dt.date(2026, 6, 4),
+           _aisdk_day(4).with_columns(pl.col("Latitude").cast(pl.Float32)))
+    monkeypatch.setattr(AISLakeInput, "FILES_PER_SCAN", 8)
+    data_input = AISLakeInput.from_lake(AISDataLake(days_lake), sources=["aisdk"])
+    scans = _count_scans(monkeypatch)
+
+    frame = data_input.load().collect()
+
+    assert [len(files) for _, files in scans] == [3, 1]
+    assert frame.height == 16
+    assert frame.schema["latitude"] == pl.Float64
+
+
+@pytest.mark.parametrize("per_file", [False, True])
+def test_a_vessel_filter_reaches_the_scan_of_each_source(days_lake, monkeypatch, per_file):
+    """So that the row groups of other vessels are skipped in files sorted by MMSI."""
+    monkeypatch.setattr(AISLakeInput, "FILES_PER_SCAN", 8)
+    lake = AISDataLake(days_lake)
+    description = AISLakeInput.from_lake(lake, mmsis=[111, 222]).describe()
+    if per_file:
+        aisdk = [file["path"] for file in description["files"] if file["source"] == "aisdk"]
+        description["mmsis"] = {aisdk[0]: [111], aisdk[1]: [222]}
+
+    lazyframe = DataInput.create(description).load().lazyframe
+    plan = lazyframe.filter(pl.col("mmsi") == 111).explain()
+
+    scans = plan.count("Parquet SCAN")
+    assert scans == 2
+    assert plan.count("SELECTION:") == scans
