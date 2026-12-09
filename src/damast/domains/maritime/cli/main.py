@@ -4,6 +4,7 @@ Entry point of 'damast-maritime'.
 from damast.cli.main import MainParser
 from damast.domains.maritime.cli.convert import MaritimeConvertParser
 from damast.domains.maritime.cli.datalake_prepare import DatalakePrepareParser
+from damast.domains.maritime.cli.land_mask import LandMaskParser
 from damast.domains.maritime.cli.privacy import PrivacyParser
 
 
@@ -22,6 +23,10 @@ def run():
                                          help="Check an AIS data lake; sort its files, record their checksums,"
                                               " build its vessel index",
                                          parser_klass=DatalakePrepareParser)
+    main_parser.attach_subcommand_parser(subcommand="land-mask",
+                                         help="The distance to land over a box, from land polygons - for the"
+                                              " look-ahead to the coast",
+                                         parser_klass=LandMaskParser)
     main_parser.run()
 
 

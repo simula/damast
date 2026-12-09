@@ -20,6 +20,7 @@ from damast.data_handling.transformers.augmenters import (
 )
 from damast.data_handling.transformers.filters import DropDuplicates, Filter
 from damast.domains.maritime.math.spatial import EARTH_RADIUS_IN_KM
+from damast.domains.maritime.transformers.context import AnchorageAttraction, CoastLookAhead, SteeringForce
 
 __all__ = [
     "AngularVelocity",
@@ -606,7 +607,9 @@ class VesselPositionJump(PositionJump):
     @damast.core.input({"speed": {"unit": "km / h"}, "delta_distance": {"unit": "km"}, "vessel_ship_type": {}})
     @damast.core.output({"position_jump": {"representation_type": bool}})
     def transform(self, df: AnnotatedDataFrame) -> AnnotatedDataFrame:
-        limits = {code: speed_kn for group, speed_kn in self.group_max_speed_kn.items() for code in VESSEL_GROUPS[group]}
+        limits = {code: speed_kn
+                  for group, speed_kn in self.group_max_speed_kn.items()
+                  for code in VESSEL_GROUPS[group]}
         max_speed_kn = (pl.col(self.get_name("vessel_ship_type"))
                         .replace_strict(limits, default=self.max_speed_kn, return_dtype=pl.Float64))
 
@@ -770,4 +773,55 @@ class KinematicsPipeline:
                  name_mappings={"group": group, "x": ship_type, "out": "vessel_ship_type"})
             .add("ml_vessel_group", OneHot(VESSEL_GROUPS, unmatched=True),
                  name_mappings={"x": "vessel_ship_type", **columns})
+        )
+
+    @classmethod
+    def context(cls,
+                name: str,
+                base_dir: str | Path,
+                land_masks: list[str | Path],
+                anchorages: str | Path,
+                *,
+                opening_angle_deg: float = 45.0,
+                look_ahead_s: float = 1800.0,
+                max_distance_km: float = 20.0,
+                rays: int = 5,
+                land_masks_sha256: list[str] | None = None,
+                anchorages_sha256: str | None = None,
+                lat: str = "latitude",
+                lon: str = "longitude",
+                sog: str = "sog",
+                cog: str = "cog") -> DataProcessingPipeline:
+        """
+        What lies ahead of a vessel as model inputs
+        :data:`damast.domains.maritime.transformers.context.CONTEXT_FEATURES`: the coast in a cone of
+        ``opening_angle_deg`` along its course (:class:`CoastLookAhead`), the pull of an anchorage ahead (:class:`AnchorageAttraction`), and the steering both make likely (:class:`SteeringForce`).
+
+        :param name: Name of the pipeline
+        :param base_dir: Base directory of the pipeline
+        :param land_masks: The land masks of the regions, see :class:`damast.domains.maritime.geography.LandMask`
+        :param anchorages: The anchorages, a CSV with ``latitude`` and ``longitude``
+        :param opening_angle_deg: Width of the cone ahead, in degrees
+        :param look_ahead_s: Time ahead, in seconds - the cone reaches as far as the vessel gets in it
+        :param max_distance_km: Longest reach of the cone, in km
+        :param rays: Number of rays across the cone
+        :param land_masks_sha256: The land masks' SHA-256 as recorded, checked - None to take them as they are
+        :param anchorages_sha256: The anchorages' SHA-256 as recorded, checked - None to take it as it is
+        :return: The pipeline, e.g. to extend another one with
+        """
+        cone = {
+            "opening_angle_deg": opening_angle_deg,
+            "look_ahead_s": look_ahead_s,
+            "max_distance_km": max_distance_km,
+        }
+        positions = {"lat": lat, "lon": lon, "sog": sog, "cog": cog}
+        return (
+            DataProcessingPipeline(name=name, base_dir=base_dir)
+            .add("coast_ahead", CoastLookAhead(land_masks=land_masks, land_masks_sha256=land_masks_sha256, rays=rays,
+                                               **cone),
+                 name_mappings=positions)
+            .add("anchorage_ahead", AnchorageAttraction(anchorages=anchorages, anchorages_sha256=anchorages_sha256,
+                                                        **cone),
+                 name_mappings=positions)
+            .add("steering", SteeringForce())
         )

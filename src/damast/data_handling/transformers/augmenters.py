@@ -233,6 +233,21 @@ class SphericalKDTreeAugmenter:
         chord = self._tree.query(self.unit_vectors(x, y), workers=self._workers)[0]
         return 2.0 * np.arcsin(np.minimum(chord / 2.0, 1.0))
 
+    def nearest(self,
+                x: npt.NDArray[np.float64],
+                y: npt.NDArray[np.float64]) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.int64]]:
+        """
+        The angle to the nearest reference point of each position, as :meth:`__call__`, and its index.
+
+        :param x: Latitudes of the positions, in radians
+        :param y: Longitudes of the positions, in radians
+        :return: The angles in radians, and the indices of the reference points
+        """
+        if len(x) == 0:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.int64)
+        chord, index = self._tree.query(self.unit_vectors(x, y), workers=self._workers)
+        return 2.0 * np.arcsin(np.minimum(chord / 2.0, 1.0)), np.asarray(index, dtype=np.int64)
+
 
 class AddUndefinedValue(PipelineElement):
     """

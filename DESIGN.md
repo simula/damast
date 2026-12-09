@@ -144,3 +144,26 @@ commits, not here.
 - **Consequences:** the default stays `"east_north"`: a trained model is rebuilt from its class and parameters
   and only its weights are loaded, so a default of `"course"` would change the forecasts of earlier runs
   silently. A window without a course (sine and cosine 0) gets no correction in the course frame.
+
+## Look-ahead context
+
+- **Decided:** 2026-12-09
+- **What:** inputs of what lies ahead of a vessel (`KinematicsPipeline.context`, `CONTEXT_FEATURES`): rays across a
+  cone of `opening_angle_deg` (45) along its course, as far as it gets in `look_ahead_s` (30 min, at most 20 km),
+  marched over a `LandMask` - the distance to land on a grid per region, rasterised once from land polygons
+  (`damast-maritime land-mask`) - give the time to the coast and the side with more room (`CoastLookAhead`); the
+  nearest known anchorage in the cone pulls (`AnchorageAttraction`); both make a force across the course and a
+  heuristic probability of a steering manoeuvre (`SteeringForce`).
+- **Why:** dead reckoning fails where vessels turn, and the models saw only a vessel's own movement - not that the
+  coast ahead forces a turn, nor that a vessel heads into an anchorage rather than away from the coast. EnvShip
+  (Ma et al., arXiv 2606.15240) found coastline context to help most nearshore.
+- **Consequences:**
+  - The context is relative to the vessel - time, side, pull - never its position.
+  - A ray steps as far as the distance to land allows (sphere tracing): a handful of lookups per ray, about 2 s per
+    million rows; the arrays of one computation are bounded by `CHUNK_ROWS`.
+  - It is approximate: land as the polygons resolve it (Natural Earth 10 m: about 0.5-1 km, fjords coarse), the
+    east-west scale of a mask's mid latitude. A vessel on land in the mask - a port the raster does not resolve - gets
+    no coast ahead; one outside every mask no coast known.
+  - The land masks and the anchorages are data by reference: the elements record their SHA-256 as parameters, and
+    one given is checked - a rerun refuses changed files.
+  - The steering probability is a heuristic, checked against the turns of the test (`turn_deg`), not fitted.
