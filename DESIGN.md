@@ -1,0 +1,84 @@
+# Design decisions
+
+The general decisions behind how damast works, and why. When a decision is revised, its text below is updated to
+the current state, and a line under **Revised** says what changed and why. Changes in general belong in the
+commits, not here.
+
+```
+## <decision>
+- **Decided:** <date>, <commit>
+- **Why:** ...
+- **Consequences:** ...
+- **Revised:** <date>, <commit> - what changed and why
+```
+
+## Experiment data by reference
+
+- **Decided:** 2026-12-01, 99293ec
+- **What:** an experiment reads its data where it lies - e.g. the files of an `AISDataLake` - and records each
+  file's path, size and SHA-256 (`Checksums`) instead of copying it.
+- **Why:** AIS datasets are large; a copy per experiment would multiply them, and a reference with checksums
+  is enough to repeat a run and to know whether its data changed.
+- **Consequences:**
+  - Checksums are taken and verified per file, before anything is read (`FileInput.check`); a changed file or
+    mapping stops a rerun unless `verify=False`.
+  - A cache of checksums (`Checksums(cache_file=...)`) avoids hashing unchanged files again.
+
+## Reading a lake input
+
+- **Decided:** 2026-12-01, 99293ec
+- **What:** `AISLakeInput.load` reads the recorded files lazily, each as a `pl.scan_parquet` of its own by
+  default; `AISLakeInput.FILES_PER_SCAN` lets one scan read up to that many files of a source - each source has
+  its own column mapping - and schema. The scans are stacked, filtered by the selection and sorted by MMSI and
+  time.
+- **Why:**
+  - One scan per file keeps the memory lowest. Measured on the test lake (3 sources, 9 days; a quarter of
+    the vessels streamed to Parquet, without the sort): 6.8 GB peak with 1 file per scan, 7.4 GB with 2,
+    8.4 GB with 4, 10.3 GB with 8 - about 0.5 GB per further file of a scan, unchanged by
+    `POLARS_MAX_CONCURRENT_SCANS`, `POLARS_ROW_GROUP_PREFETCH_SIZE` or `POLARS_MAX_CONCURRENT_SCAN_BYTES`, and
+    no faster. With the sort, which dominates a run's peak, 11.0 GB against 12.0 GB for all files of a source
+    in one scan.
+  - Many scans in one plan - 3 months of 3 sources are ~276 files - can exhaust polars' threads
+    (`MAX_THREAD_COUNT`); polars also merges some per-file scans itself. Should it happen, `FILES_PER_SCAN`
+    of 2 halves the scans for ~0.65 GB more.
+  - Exactly the recorded files are read - a file list, not a glob or Hive partitions, which would also pick
+    up files added later.
+- **Consequences:**
+  - The vessels an index found per file stay exact also in a scan of several files: they are filtered by
+    all their vessels first - which reaches the scan, so row groups of other vessels are skipped in files
+    sorted by MMSI - then each by its own, by a semi-join on the file.
+  - The result stays lazy; the features are written streaming, one part of the vessels at a time.
+  - Pushdown of a vessel filter needs the source's `timestamp_format` in the mapping: an inferred timestamp
+    format keeps filters above the parse.
+- **Revised:** 2026-12-08 - scans of several files of a source (`FILES_PER_SCAN`), kept at one file per scan
+  by default after measuring their memory; the per-file vessels are kept by a semi-join.
+
+## Specification and record of a run
+
+- **Decided:** 2026-12-07, 4f1802b and eebe876
+- **What:** a run writes `experiment.yaml` first - what it does, its input as a selection (sources, days,
+  filter) - and `experiment-report.yaml` at its end - what it read (files, checksums), the environment, a
+  protocol per stage and the results.
+- **Why:** the specification can be written, edited and run again without the record's details; the record
+  states exactly what one run read and found.
+- **Consequences:** a rerun of the specification resolves the selection anew (new files of its days are read);
+  a rerun of the report reads the recorded files, checked against their checksums.
+
+## Repeatable evaluation windows
+
+- **Decided:** 2026-12-08, 63606a7
+- **What:** the windows an evaluation draws (`max_windows`) come from a generator of their own, seeded by the
+  experiment's seed.
+- **Why:** drawn from numpy's global generator, the test windows depended on how many random draws the
+  training made before - on the models, their epochs and early stopping.
+- **Consequences:** runs with the same seed and data are evaluated on the same windows; runs from before are
+  not comparable window by window.
+
+## Models without trainable weights
+
+- **Decided:** 2026-12-08, 12839cc
+- **What:** a model without trainable weights - e.g. dead reckoning with a fixed gain - is evaluated, not
+  trained: its weights become its best checkpoint, its losses on the training and validation data a one-epoch
+  history.
+- **Why:** training cannot change it; its epochs only waited for early stopping.
+- **Consequences:** comparisons that read a reference's history keep working.
