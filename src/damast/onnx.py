@@ -87,7 +87,10 @@ class OnnxModel:
 
         self._session = onnxruntime.InferenceSession(str(directory / ONNX_FILENAME),
                                                      providers=["CPUExecutionProvider"])
-        self._input = self._session.get_inputs()[0].name
+        window = self._session.get_inputs()[0]
+        self._input = window.name
+        # keras < 3.13 exports torch models with the batch size they were traced with, not an open one
+        self._batch_size = window.shape[0] if isinstance(window.shape[0], int) else None
 
     @classmethod
     def export(cls, run_dir: str | Path, model: str, destination: str | Path) -> Path:
@@ -151,4 +154,9 @@ class OnnxModel:
         :param windows: Of shape ``(batch, sequence_length, features)``
         :return: The output, e.g. ``(batch, forecast_length, targets)`` - or ``2 * targets`` if probabilistic
         """
-        return self._session.run(None, {self._input: np.asarray(windows, dtype=np.float32)})[0]
+        windows = np.asarray(windows, dtype=np.float32)
+        if self._batch_size is None:
+            return self._session.run(None, {self._input: windows})[0]
+
+        batches = [windows[start:start + self._batch_size] for start in range(0, len(windows), self._batch_size)]
+        return np.concatenate([self._session.run(None, {self._input: batch})[0] for batch in batches])
