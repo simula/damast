@@ -167,3 +167,33 @@ commits, not here.
   - The land masks and the anchorages are data by reference: the elements record their SHA-256 as parameters, and
     one given is checked - a rerun refuses changed files.
   - The steering probability is a heuristic, checked against the turns of the test (`turn_deg`), not fitted.
+
+## Judging features
+
+- **Decided:** 2026-12-09
+- **What:** what an input brings is measured, not assumed:
+  - **Ablation by inputs:** runs differ only in the task's `features`, while the features keep the same columns
+    (`TemporalForecastTask.carried_columns`). The features' key takes the columns as a set, so such runs share their
+    features, and they are tested on the same windows.
+  - **Paired comparison:** `PairedComparison` pairs two runs' errors window by window, and gives per stratum the gain
+    with a paired bootstrap interval.
+  - **Permutation importance:** `Experiment(importance_groups=...)` gives, per group of inputs, the relative increase
+    of the test error with the group's inputs of each window replaced by those of another window.
+  - **Noise floor:** `Experiment(training_seed=...)` reseeds the training alone. A rerun with another seed tells what
+    difference is the noise of a training.
+- **Why:** a run with all inputs cannot say which of them helped, and two runs differ by more than their inputs:
+  - by the windows they are tested on, unless these are the same;
+  - by the training's noise, which is no smaller than what one input may bring.
+- **Consequences:**
+  - Carried columns are also in the predictions (`last_<column>`), so an evaluation can tell windows apart by them,
+    e.g. near the coast, without making them inputs.
+  - The key of the features changed (columns sorted), so features stored before are computed once more.
+  - The importance is reliance, not improvement:
+    - groups that carry the same information share it;
+    - a group the model relies on may forecast no better than a model without it.
+
+    Only the ablation answers whether a group improves the forecast.
+  - The importance predicts each batch as it is and permuted, so that both errors are of the same inputs. Two passes
+    over the windows need not give identical inputs: rows of a vessel at the same time are resampled in either order.
+  - Groups that dead reckoning reads inside a model (speed, course) are not permuted: shuffling them breaks the
+    reference, not a learned reliance.

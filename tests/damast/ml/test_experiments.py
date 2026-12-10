@@ -1238,3 +1238,71 @@ def test_a_forecast_is_evaluated_per_turn_and_at_most_so_many_windows_per_vessel
     assert (recorded.max_windows_per_group, recorded.course_features) == (4, course)
     with pytest.raises(ValueError, match="course_features must be"):
         Experiment(learning_task=task, input_data=data, course_features=["cog_sin"])
+
+
+def test_a_forecast_reports_the_importance_of_input_groups_and_carries_columns(tmp_path):
+    """Dead reckoning relies on the track, not on the course: only shuffling the track makes it worse."""
+    from damast.domains.maritime.transformers import TrackCoordinates
+    from damast.ml.models.baselines import ConstantVelocity
+
+    data = _temporal_dataset(tmp_path / "data.parquet")
+    pipeline = DataProcessingPipeline(name="tracks", base_dir=tmp_path) \
+        .add("track", TrackCoordinates(), name_mappings={"group": "mmsi", "sort": "date_time_utc"}) \
+        .add("course", CourseSinCos())
+    targets = ["track_east_km", "track_north_km"]
+    course = ["cog_sin", "cog_cos"]
+    reckoning = {"forecast_length": 2, "position_features": targets, "window": "10m", "forecast_horizon": "4m"}
+
+    def experiment(features, training_seed=None, **kwargs):
+        task = TemporalForecastTask(
+            label="importance", pipeline=pipeline, features=features, targets=targets,
+            models=[ModelInstanceDescription(ConstantVelocity, reckoning)],
+            group_column="mmsi", timestamp_column="date_time_utc",
+            window="10m", sequence_length=5, forecast_horizon="4m", forecast_length=2,
+            max_gap="5m", target_reference="last_input", carried_columns=[*course, "sog"],
+            training_parameters=TrainingParameters(epochs=1, steps_per_epoch=1, validation_steps=1))
+        return Experiment(learning_task=task, input_data=data, output_directory=tmp_path / "runs",
+                          batch_size=8, evaluation_steps=None, seed=7, max_evaluation_windows=60,
+                          training_seed=training_seed, **kwargs)
+
+    with_course = experiment([*targets, *course], training_seed=3, course_features=course,
+                             importance_groups={"track": targets, "course": course})
+    report = Path(with_course.run())
+
+    # no trainable weights, nothing learned to rely on: no importance in the evaluation
+    assert "importance" not in yaml.safe_load(report.read_text())["evaluation"]["ConstantVelocity-importance"]
+
+    # its reliance on the track all the same, as the evaluation measures it
+    features = AnnotatedDataFrame.from_file(report.parent / Experiment.FEATURES_FILENAME)
+    test = pl.read_parquet(report.parent / Experiment.GROUPS_FILENAME).filter(pl.col("partition") == "test")
+    windows = with_course.evaluation_windows(features, "mmsi", test["mmsi"].to_list(), max_windows=60, seed=7)
+    model = with_course._trained_models[0]
+    y_true, _, last_inputs = model.predict_batches(with_course.create_generator(
+        features, "mmsi", windows["mmsi"].unique().to_list(), infinite=False, windows=windows))
+    importance = with_course.permutation_importance(model, features, "mmsi", windows, y_true, last_inputs)
+    assert importance["track"]["increase"] > 0.0
+    assert (importance["course"]["increase"], importance["course"]["std"]) == (0.0, 0.0)
+    assert all(value == 0.0 for value in importance["course"]["turns"].values())
+
+    predictions = pl.read_parquet(report.parent / "ConstantVelocity-importance" / "predictions-test.parquet")
+    # carried, not an input: its value at the end of the input
+    assert predictions["last_sog"].null_count() == 0
+
+    recorded = Experiment.from_file(report)
+    assert (recorded.training_seed, recorded.importance_groups) == (3, {"track": targets, "course": course})
+    assert recorded.learning_task.carried_columns == [*course, "sog"]
+
+    # without the course as input, the same columns kept: the same features - and another training seed keeps the
+    # split and the windows
+    without_course = experiment(targets, training_seed=4)
+    assert without_course.features_determined_by("input")[0]["columns"] == \
+        with_course.features_determined_by("input")[0]["columns"]
+    again = Path(without_course.run())
+    assert pl.read_parquet(again.parent / Experiment.GROUPS_FILENAME).equals(
+        pl.read_parquet(report.parent / Experiment.GROUPS_FILENAME))
+    others = pl.read_parquet(again.parent / "ConstantVelocity-importance" / "predictions-test.parquet")
+    assert others.select("mmsi", "window_start").equals(predictions.select("mmsi", "window_start"))
+    assert others["last_cog_cos"].null_count() == 0
+
+    with pytest.raises(ValueError, match="importance groups"):
+        experiment(targets, importance_groups={"x": ["unknown"]})

@@ -874,6 +874,36 @@ class GroupWindowAccessor(_GroupAccessorBase):
                        .sort("__window"))
         return (last_marked["__t"] >= last_marked["__start"]).fill_null(False).alias("spans_break")
 
+    def at_input_end(self,
+                     windows: pl.DataFrame,
+                     columns: list[str],
+                     window: str | timedelta | float) -> pl.DataFrame:
+        """
+        The values of columns at the end of each window's input: those of the group's last row up to it - as a held
+        step input sees them.
+
+        :param windows: The windows, as :func:`tile_windows` lists them
+        :param columns: The columns
+        :param window: Duration of the input window
+        :return: Per window, in their order, the columns' values - null where the group has no row up to its end
+        """
+        span = self._to_time_units("window", window)
+        group_ids = windows[self.group_column].unique().to_list()
+        rows = (self.df
+                .filter(pl.col(self.group_column).is_in(group_ids))
+                .select(pl.col(self.group_column), pl.col(self.timestamp_column).to_physical().alias("__t"), *columns)
+                .sort("__t")
+                .collect())
+        ends = (windows
+                .select(pl.col(self.group_column), (pl.col("window_start").to_physical() + span).alias("__end"))
+                .with_row_index("__window"))
+        # both sides are sorted by their key, which polars cannot check per group
+        last = (ends.sort("__end")
+                .join_asof(rows, left_on="__end", right_on="__t", by=self.group_column, strategy="backward",
+                           check_sortedness=False)
+                .sort("__window"))
+        return last.select(columns)
+
     def _draw_starts(self, segments: pl.DataFrame, span: float, size: int,
                      group_weights: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
         """

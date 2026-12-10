@@ -6,6 +6,7 @@ from damast.ml.evaluation import (
     ClassificationMetrics,
     ForecastMetrics,
     GaussianMetrics,
+    PairedComparison,
 )
 
 
@@ -144,3 +145,52 @@ def test_gaussian_metrics_of_a_calibrated_forecast():
     assert metrics["coverage_90"]["b"] == pytest.approx(0.9, abs=0.02)
     # the CRPS of a calibrated normal forecast is std / sqrt(pi)
     assert metrics["crps"]["a"] == pytest.approx(std / np.sqrt(np.pi), rel=0.03)
+
+
+def _predictions(errors_east: list[float], order: list[int] | None = None) -> pl.DataFrame:
+    """Predictions of one step, east and north, off by ``errors_east`` km to the east - in ``order``."""
+    frame = pl.DataFrame({
+        "mmsi": list(range(len(errors_east))),
+        "window_start": [0] * len(errors_east),
+        "true_east_1": [0.0] * len(errors_east),
+        "true_north_1": [0.0] * len(errors_east),
+        "predicted_east_1": errors_east,
+        "predicted_north_1": [0.0] * len(errors_east),
+        "turn_deg": [5.0, 60.0] * (len(errors_east) // 2),
+    })
+    return frame if order is None else frame[order]
+
+
+def test_a_paired_comparison_gives_the_gain_per_stratum_with_its_interval():
+    reference = _predictions([2.0, 4.0] * 50)
+    # the other halves the error of the turning windows only - and holds the windows in another order
+    other = _predictions([2.0, 2.0] * 50, order=list(reversed(range(100))))
+    key = ["mmsi", "window_start"]
+
+    result = PairedComparison(reference, other, targets=["east", "north"], key=key).compare(
+        strata={"turning": pl.col("turn_deg") >= 45, "none": pl.col("turn_deg") > 90})
+
+    assert list(result) == ["all", "turning"]
+    assert result["turning"]["windows"] == 50
+    assert result["turning"]["gain"] == pytest.approx(0.5)
+    assert result["turning"]["gain_interval"] == pytest.approx([0.5, 0.5])
+    assert result["all"]["gain"] == pytest.approx(1 - 2.0 / 3.0)
+    assert result["all"]["better"] == pytest.approx(0.5)
+
+    same = PairedComparison(reference, reference, targets=["east", "north"], key=key).compare()
+    assert same["all"]["gain"] == 0.0 and same["all"]["gain_interval"] == [0.0, 0.0]
+
+    with pytest.raises(ValueError, match="the windows differ"):
+        PairedComparison(reference, other.with_columns(pl.col("mmsi") + 1), targets=["east", "north"], key=key)
+
+
+def test_a_paired_comparison_interval_covers_a_noisy_gain():
+    rng = np.random.default_rng(1)
+    reference = rng.exponential(1.0, 2000)
+    other = reference * 0.9 + rng.normal(0, 0.05, 2000).clip(-0.05, 0.05)
+
+    result = PairedComparison.stratum(reference, other, resamples=500, seed=0)
+
+    low, high = result["gain_interval"]
+    assert low < result["gain"] < high
+    assert low > 0.05 and high < 0.15

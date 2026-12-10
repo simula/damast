@@ -17,6 +17,7 @@ __all__ = [
     "ClassificationMetrics",
     "ForecastMetrics",
     "GaussianMetrics",
+    "PairedComparison",
     "classification_metrics",
     "forecast_metrics",
 ]
@@ -211,6 +212,20 @@ class ForecastMetrics:
         return metrics
 
     @classmethod
+    def window_errors(cls, predictions: pl.DataFrame, targets: list[str]) -> np.ndarray:
+        """
+        The error of each window: its Euclidean error averaged over the forecast steps - its ``ade``.
+
+        :param predictions: The predictions of an evaluation, see :meth:`grouped`
+        :param targets: Names of the targets
+        :return: The error per window, in the predictions' order
+        """
+        forecast_length = sum(1 for c in predictions.columns if c.startswith(f"true_{targets[0]}_"))
+        error = (cls._values(predictions, "predicted", targets, forecast_length)
+                 - cls._values(predictions, "true", targets, forecast_length))
+        return np.sqrt((error ** 2).sum(axis=2)).mean(axis=1)
+
+    @classmethod
     def _values(cls, predictions: pl.DataFrame, kind: str, targets: list[str], forecast_length: int) -> np.ndarray:
         """
         The columns ``<kind>_<target>_<step>`` of predictions as an array.
@@ -270,6 +285,96 @@ class GaussianMetrics:
             "coverage_90": per_target(np.abs(z) <= cls.Z_90),
             "crps": per_target(crps),
             "std": per_target(std),
+        }
+
+
+class PairedComparison:
+    """
+    Two forecasts of the same windows - e.g. of one model trained with and without some inputs - compared window by
+    window: per stratum of the windows the difference of their errors (``ade``), with an interval from a paired
+    bootstrap, so that a difference can be told from the noise of the windows drawn.
+
+    :param reference: The predictions of the reference, see :meth:`ForecastMetrics.grouped`
+    :param other: The predictions of the other forecast, of the same windows in any order
+    :param targets: Names of the targets
+    :param key: The columns identifying a window, e.g. its group and ``window_start``
+    :raise ValueError: If the two do not hold the same windows
+    """
+
+    #: The share of the bootstrap distribution inside the interval
+    CONFIDENCE: ClassVar[float] = 0.95
+
+    #: Resamples drawn at once - bounds the memory of a bootstrap
+    CHUNK_RESAMPLES: ClassVar[int] = 100
+
+    frame: pl.DataFrame
+    reference_errors: np.ndarray
+    other_errors: np.ndarray
+
+    def __init__(self, reference: pl.DataFrame, other: pl.DataFrame, targets: list[str], key: list[str]):
+        if reference.height != other.height or reference.select(key).n_unique() != reference.height:
+            raise ValueError(f"{self.__class__.__name__}.__init__: the windows differ - {reference.height} and"
+                             f" {other.height}, or a key {key} is not unique")
+
+        aligned = reference.select(key).with_row_index("__reference").join(
+            other.with_row_index("__other").select([*key, "__other"]), on=key, how="inner")
+        if aligned.height != reference.height:
+            raise ValueError(f"{self.__class__.__name__}.__init__: the windows differ - only {aligned.height} of"
+                             f" {reference.height} are in both")
+
+        order = aligned.sort("__reference")["__other"]
+        self.frame = reference
+        self.reference_errors = ForecastMetrics.window_errors(reference, targets)
+        self.other_errors = ForecastMetrics.window_errors(other[order], targets)
+
+    def compare(self,
+                strata: dict[str, pl.Expr] | None = None,
+                resamples: int = 1000,
+                seed: int = 0) -> dict[str, dict[str, Any]]:
+        """
+        The comparison on all windows and per stratum.
+
+        :param strata: Per name the windows of a stratum, an expression over the reference's predictions (e.g.
+            ``pl.col("turn_deg") >= 45``) - a stratum without windows is left out
+        :param resamples: Draws of the bootstrap
+        :param seed: Seed of the bootstrap
+        :return: Per stratum (``"all"`` first): its ``windows``, both mean errors, the ``gain`` of the other
+            (``1 - other / reference``: positive if it is better) with its ``gain_interval``, and the share of
+            windows the other forecasts better (``better``)
+        """
+        results = {"all": self.stratum(self.reference_errors, self.other_errors, resamples, seed)}
+        if not strata:
+            return results
+
+        masks = self.frame.select([expr.fill_null(False).alias(name) for name, expr in strata.items()])
+        for name in masks.columns:
+            mask = masks[name].to_numpy()
+            if mask.any():
+                results[name] = self.stratum(self.reference_errors[mask], self.other_errors[mask], resamples, seed)
+        return results
+
+    @classmethod
+    def stratum(cls, reference: np.ndarray, other: np.ndarray, resamples: int, seed: int) -> dict[str, Any]:
+        """The comparison of the errors of one stratum's windows, see :meth:`compare`."""
+        rng = np.random.default_rng(seed)
+        windows = len(reference)
+
+        gains = []
+        for start in range(0, resamples, cls.CHUNK_RESAMPLES):
+            draws = rng.integers(0, windows, size=(min(cls.CHUNK_RESAMPLES, resamples - start), windows))
+            reference_means = reference[draws].mean(axis=1)
+            gains.append(1 - other[draws].mean(axis=1) / np.where(reference_means > 0, reference_means, np.nan))
+        gains = np.concatenate(gains)
+
+        tail = (1 - cls.CONFIDENCE) / 2
+        reference_mean = float(reference.mean())
+        return {
+            "windows": windows,
+            "reference_ade": reference_mean,
+            "other_ade": float(other.mean()),
+            "gain": ForecastMetrics.skill(float(other.mean()), reference_mean),
+            "gain_interval": [float(np.nanquantile(gains, tail)), float(np.nanquantile(gains, 1 - tail))],
+            "better": float((other < reference).mean()),
         }
 
 

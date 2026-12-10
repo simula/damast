@@ -266,6 +266,10 @@ class TemporalForecastTask(ForecastTask):
         since the end of the input window - e.g. a displacement from cumulative track coordinates
     :param segment_breaks: A boolean column of the pipeline's result marking rows no training or validation
         window may contain, e.g. a position jump - the test reports the windows without them apart
+    :param carried_columns: Columns of the pipeline's result the features keep besides the inputs, e.g. to tell
+        windows apart in an evaluation: the predictions hold their value at the end of each window's input
+        (``last_<column>``) - unless it is an input. Runs whose inputs differ but whose columns are the same share
+        their features
     """
     timestamp_column: str
     window: str | float
@@ -274,6 +278,7 @@ class TemporalForecastTask(ForecastTask):
     step_features: list[str] | None
     target_reference: str
     segment_breaks: str | None
+    carried_columns: list[str] | None
 
     FIELDS: ClassVar[tuple[str, ...]] = (
         *ForecastTask.FIELDS,
@@ -284,6 +289,7 @@ class TemporalForecastTask(ForecastTask):
         "step_features",
         "target_reference",
         "segment_breaks",
+        "carried_columns",
     )
 
     def __init__(self, *,
@@ -294,11 +300,13 @@ class TemporalForecastTask(ForecastTask):
                  step_features: list[str] | None = None,
                  target_reference: str = "absolute",
                  segment_breaks: str | None = None,
+                 carried_columns: list[str] | None = None,
                  **kwargs):
         super().__init__(**kwargs)
         self.step_features = step_features
         self.target_reference = target_reference
         self.segment_breaks = segment_breaks
+        self.carried_columns = None if carried_columns is None else list(carried_columns)
 
         for name, value in [("window", window), ("forecast_horizon", forecast_horizon), ("max_gap", max_gap)]:
             if isinstance(value, datetime.timedelta):
@@ -312,10 +320,13 @@ class TemporalForecastTask(ForecastTask):
 
     @property
     def columns(self) -> list[str]:
-        """The columns of the pipeline's result the task reads: its group, time, features, targets and breaks."""
+        """
+        The columns of the pipeline's result the task reads: its group, time, features, targets, breaks and carried
+        columns.
+        """
         breaks = [] if self.segment_breaks is None else [self.segment_breaks]
         return list(dict.fromkeys([self.group_column, self.timestamp_column, *self.features, *self.targets,
-                                   *breaks]))
+                                   *breaks, *(self.carried_columns or [])]))
 
 
 class ClassificationTask(LearningTask):
@@ -545,6 +556,9 @@ class Experiment:
                  course_features: list[str] | None = None,
                  evaluations: list[DatasetEvaluation | dict[str, Any]] | None = None,
                  evaluated: dict[str, str] | None = None,
+                 training_seed: int | None = None,
+                 importance_groups: dict[str, list[str]] | None = None,
+                 importance_repeats: int = 3,
                  ):
         """
         :param learning_task:  A description of the machine-learning model setup
@@ -594,8 +608,16 @@ class Experiment:
             :class:`DatasetEvaluation`; a window task only
         :param evaluated: Per evaluation of an earlier run the path of its ``evaluation.yaml``, relative to the run's
             directory, as its report recorded it - replaced by :meth:`run`
-        :raise ValueError: If partitions is a number less than 1, an evaluation group is not a feature, two
-            evaluations have the same label, or there are evaluations of a task that is not a window task
+        :param training_seed: If given, the seed of the training alone - its initial weights and the windows it
+            draws - while ``seed`` keeps the split and the windows of the validation and the test: runs that differ
+            only in it tell what difference is the noise of a training
+        :param importance_groups: Per name a group of the task's features - the evaluation on fixed windows of a
+            forecast then also gives each model's permutation importance of each group, see
+            :meth:`permutation_importance`
+        :param importance_repeats: Permutations per group of the importance
+        :raise ValueError: If partitions is a number less than 1, an evaluation group or a feature of an importance
+            group is not a feature, two evaluations have the same label, or there are evaluations of a task that is
+            not a window task
         """
         if isinstance(learning_task, LearningTask):
             self.learning_task = learning_task
@@ -636,6 +658,16 @@ class Experiment:
         unknown = sorted(set(self.evaluation_groups or []) - set(self.learning_task.features))
         if unknown:
             raise ValueError(f"{self.__class__.__name__}.__init__: the evaluation groups {unknown} are not"
+                             f" features of the task")
+
+        self.training_seed = training_seed
+        self.importance_groups = None if importance_groups is None else {name: list(features) for name, features
+                                                                         in importance_groups.items()}
+        self.importance_repeats = importance_repeats
+        unknown = sorted({f for features in (self.importance_groups or {}).values() for f in features}
+                         - set(self.learning_task.features))
+        if unknown:
+            raise ValueError(f"{self.__class__.__name__}.__init__: the importance groups' {unknown} are not"
                              f" features of the task")
 
         self.course_features = None if course_features is None else list(course_features)
@@ -871,7 +903,8 @@ class Experiment:
             determined_by[f"step.{index:02d}.{step['name']}"] = Digest.of_data(step)
 
         determined_by.update({
-            "columns": task.columns,
+            # as a set: runs whose inputs differ, but not the columns kept, share their features
+            "columns": sorted(task.columns),
             "group_column": task.group_column,
             "sequence_length": None if isinstance(task, _WINDOW_TASKS) else task.sequence_length,
             "damast": {key: value for key, value in (self.environment or {}).get("damast", {}).items()
@@ -1443,6 +1476,9 @@ class Experiment:
         holds its windows, metrics and skill on the others - the windows a training draws from. With
         :attr:`course_features`, the predictions hold the turn of each window (``turn_deg``, see
         :meth:`turn_degrees`), and each model's ``turns`` the same per stratum of :attr:`TURN_STRATA` with windows.
+        The task's ``carried_columns`` are in the predictions as their value at the end of each window's input
+        (``last_<column>``). With :attr:`importance_groups`, each forecast model with trainable weights has the
+        permutation importance of each group as ``importance``, see :meth:`permutation_importance`.
 
         :param models: The trained models
         :param adf: The dataframe with the features
@@ -1455,6 +1491,7 @@ class Experiment:
         group_ids = windows[group].unique().to_list()
         is_forecast = not isinstance(self.learning_task, ClassificationTask)
         spans_break = self._spans_break(adf, group, windows)
+        carried = self._carried(adf, group, windows)
         results = {}
         evaluated = {}
         for model in models:
@@ -1477,6 +1514,8 @@ class Experiment:
             predictions = self._predictions_frame(windows, y_true, y_pred, last_inputs, std)
             if spans_break is not None:
                 predictions = predictions.with_columns(spans_break)
+            if carried is not None:
+                predictions = predictions.with_columns(carried)
             turns = self.turn_degrees(y_true, last_inputs)
             if turns is not None:
                 predictions = predictions.with_columns(pl.Series("turn_deg", turns))
@@ -1506,7 +1545,108 @@ class Experiment:
             for name, groups in self.group_results(evaluated, is_forecast).items():
                 results[name]["groups"] = groups
 
+        if self.importance_groups and is_forecast:
+            # a model without trainable weights learned nothing to rely on, e.g. a fixed dead reckoning
+            for model in [m for m in models if m.model.trainable_weights]:
+                y_true, _, _, last_inputs = evaluated[model.name]
+                results[model.name]["importance"] = self.permutation_importance(model, adf, group, windows,
+                                                                                y_true, last_inputs)
+
         return results
+
+    def permutation_importance(self,
+                               model: BaseModel,
+                               adf: AnnotatedDataFrame,
+                               group: str,
+                               windows: pl.DataFrame,
+                               y_true: np.ndarray,
+                               last_inputs: np.ndarray) -> dict[str, dict[str, Any]]:
+        """
+        How much a trained model relies on each of :attr:`importance_groups`: the group's inputs of every window are
+        replaced by those of another window - the whole sequence, a random permutation of the windows - and the
+        relative increase of the error (``ade``) is the importance, 0 for an input the model does not use.
+
+        Each batch is predicted as it is and permuted, so that both errors are of the same inputs but the group's.
+        It is reliance, not improvement: a group the model uses may forecast no better than a model without it, and
+        groups that carry the same information share their importance.
+
+        :param model: The trained model
+        :param adf: The dataframe with the features
+        :param group: Column identifying a group
+        :param windows: The windows, see :func:`evaluation_windows`
+        :param y_true: The windows' true values, for their strata of :attr:`TURN_STRATA`
+        :param last_inputs: The last input step of each window, for the same
+        :return: Per group the mean ``increase`` of the error over :attr:`importance_repeats` permutations, its
+            ``std``, and with :attr:`course_features` the mean increase per stratum of :attr:`TURN_STRATA` (``turns``)
+        """
+        features = self.learning_task.features
+        turns = self.turn_degrees(y_true, last_inputs)
+        strata = {} if turns is None else {stratum: (turns >= low) & (turns < high)
+                                          for stratum, (low, high) in self.TURN_STRATA.items()}
+        strata = {stratum: mask for stratum, mask in strata.items() if mask.any()}
+
+        model.load_best_weights()
+        importance = {}
+        for name, group_features in (self.importance_groups or {}).items():
+            columns = [features.index(f) for f in group_features]
+            increases = {"all": [], **{stratum: [] for stratum in strata}}
+            for repeat in range(self.importance_repeats):
+                rng = np.random.default_rng([self.seed or 0, repeat])
+                donors = windows[rng.permutation(windows.height)]
+                batches = zip(self.create_generator(adf, group=group, group_ids=windows[group].unique().to_list(),
+                                                    infinite=False, windows=windows),
+                              self.create_generator(adf, group=group, group_ids=donors[group].unique().to_list(),
+                                                    infinite=False, windows=donors))
+                errors, permuted_errors = self._permuted_errors(model, batches, columns)
+
+                increases["all"].append(permuted_errors.mean() / errors.mean() - 1)
+                for stratum, mask in strata.items():
+                    increases[stratum].append(permuted_errors[mask].mean() / errors[mask].mean() - 1)
+
+            importance[name] = {"increase": float(np.mean(increases["all"])),
+                                "std": float(np.std(increases["all"]))}
+            if strata:
+                importance[name]["turns"] = {stratum: float(np.mean(increases[stratum])) for stratum in strata}
+            logger.info(f"{self.__class__.__name__}.permutation_importance: {model.name} '{name}'"
+                        f" {importance[name]['increase']:+.3f}")
+        return importance
+
+    def _permuted_errors(self,
+                         model: BaseModel,
+                         batches: Iterable[tuple[tuple, tuple]],
+                         columns: list[int]) -> tuple[np.ndarray, np.ndarray]:
+        """
+        The error (``ade``) of each window as it is, and with its inputs ``columns`` those of its donor - the
+        windows of the second batch of each pair.
+        """
+        loss = self._loss(model, self.learning_task.training_parameters.loss_function)
+
+        def window_errors(X: np.ndarray, y: np.ndarray) -> np.ndarray:
+            y_pred = keras.ops.convert_to_numpy(model.model.predict_on_batch(X))
+            if isinstance(loss, losses.GaussianNLL):
+                y_pred, _ = loss.split(y_pred.reshape(*y.shape[:2], 2 * y.shape[2]), y.shape[2])
+            return np.sqrt(((y_pred.reshape(y.shape) - y) ** 2).sum(axis=2)).mean(axis=1)
+
+        errors, permuted_errors = [], []
+        for (X, y), (donor, _) in batches:
+            X, y = np.asarray(X), np.asarray(y)
+            permuted = X.copy()
+            permuted[:, :, columns] = np.asarray(donor)[:, :, columns]
+            errors.append(window_errors(X, y))
+            permuted_errors.append(window_errors(permuted, y))
+        return np.concatenate(errors), np.concatenate(permuted_errors)
+
+    def _carried(self, adf: AnnotatedDataFrame, group: str, windows: pl.DataFrame) -> list[pl.Series] | None:
+        """The task's carried columns at the end of each window's input, as ``last_<column>`` - None without."""
+        task = self.learning_task
+        # an input is in the predictions already, as the model saw it
+        carried = [c for c in getattr(task, "carried_columns", None) or [] if c not in task.features]
+        if not carried:
+            return None
+
+        gwa = GroupWindowAccessor(df=adf, group_column=group, timestamp_column=task.timestamp_column)
+        values = gwa.at_input_end(windows, carried, window=task.window)
+        return [values[column].alias(f"last_{column}") for column in carried]
 
     def turn_degrees(self, y_true: np.ndarray, last_inputs: np.ndarray) -> np.ndarray | None:
         """
@@ -1813,6 +1953,9 @@ class Experiment:
         train_group, test_group, validate_group = self._split_groups(features, experiment_dir)
 
         validation = self.validation_data(features, group_column, validate_group)
+        if self.training_seed is not None:
+            # from here on the training's own draws: the split and the windows above keep the seed
+            self.seed_everything(self.training_seed)
         self._trained_models = [self.train(model_instance_description=description,
                                            train_generator=self.create_generator(features, group_column, train_group),
                                            validate_generator=validation,
@@ -1935,3 +2078,6 @@ class Experiment:
         yield "course_features", self.course_features
         yield "evaluations", [e.model_dump(mode="json") for e in self.evaluations]
         yield "evaluated", self.evaluated
+        yield "training_seed", self.training_seed
+        yield "importance_groups", self.importance_groups
+        yield "importance_repeats", self.importance_repeats

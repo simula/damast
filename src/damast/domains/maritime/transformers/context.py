@@ -25,8 +25,12 @@ from damast.domains.maritime.math.spatial import EARTH_RADIUS_IN_KM, offset_posi
 
 __all__ = [
     "AnchorageAttraction",
+    "ANCHORAGE_FEATURES",
+    "COAST_FEATURES",
+    "CONTEXT_DISTANCES",
     "CONTEXT_FEATURES",
     "CoastLookAhead",
+    "STEERING_FEATURES",
     "SteeringForce",
 ]
 
@@ -35,17 +39,37 @@ logger = logging.getLogger(__name__)
 #: Kilometres per nautical mile
 KM_PER_NM: float = 1.852
 
-#: The model inputs of what lies ahead, see :meth:`damast.domains.maritime.transformers.KinematicsPipeline.context`
-CONTEXT_FEATURES: list[str] = [
+#: The model inputs of the coast ahead, see :class:`CoastLookAhead`
+COAST_FEATURES: list[str] = [
     "ml_coast_ttc",
     "ml_coast_side",
     "ml_coast_push",
+]
+
+#: The model inputs of an anchorage ahead, see :class:`AnchorageAttraction`
+ANCHORAGE_FEATURES: list[str] = [
     "ml_anchorage_pull",
     "ml_anchorage_across",
+]
+
+#: The model inputs of the steering both make likely, see :class:`SteeringForce`
+STEERING_FEATURES: list[str] = [
     "ml_steer_across",
     "ml_steer_probability",
 ]
 
+#: The model inputs of what lies ahead, see :meth:`damast.domains.maritime.transformers.KinematicsPipeline.context`
+CONTEXT_FEATURES: list[str] = [
+    *COAST_FEATURES,
+    *ANCHORAGE_FEATURES,
+    *STEERING_FEATURES,
+]
+
+#: The distances ahead the context computes besides its inputs, in km - null for none in reach
+CONTEXT_DISTANCES: list[str] = [
+    "coast_distance_km",
+    "anchorage_distance_km",
+]
 
 class LookAhead(PipelineElement):
     """
