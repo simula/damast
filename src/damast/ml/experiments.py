@@ -1998,7 +1998,7 @@ class Experiment:
                                             max_windows=evaluation.max_windows or self.max_evaluation_windows,
                                             seed=self.seed,
                                             output_dir=experiment_dir / self.EVALUATIONS_DIRNAME / evaluation.label)
-            evaluated[evaluation.label] = str(Path(path).relative_to(experiment_dir))
+            evaluated[evaluation.label] = Path(path).relative_to(experiment_dir).as_posix()
 
         return evaluated
 

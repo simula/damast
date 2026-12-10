@@ -394,13 +394,15 @@ class AISLakeInput(DataInput):
             frame = frame.filter(mmsi.is_in(union))
 
         if per_file:
-            paths = pl.Enum([str(file) for file in files])
-            pairs = pl.LazyFrame({self.FILE_COLUMN: [str(file)
+            # the scan reports paths with '/', also on Windows
+            paths = pl.Enum([file.as_posix() for file in files])
+            pairs = pl.LazyFrame({self.FILE_COLUMN: [file.as_posix()
                                                      for file, file_vessels in zip(files, vessels, strict=True)
                                                      for _ in file_vessels],
                                   "mmsi": [vessel for file_vessels in vessels for vessel in file_vessels]},
                                  schema={self.FILE_COLUMN: paths, "mmsi": pl.Int64})
-            frame = (frame.with_columns(pl.col(self.FILE_COLUMN).cast(paths))
+            scanned = pl.col(self.FILE_COLUMN).str.replace_all("\\", "/", literal=True)
+            frame = (frame.with_columns(scanned.cast(paths))
                      .join(pairs, left_on=[pl.col(self.FILE_COLUMN), mmsi], right_on=[self.FILE_COLUMN, "mmsi"],
                            how="semi")
                      .drop(self.FILE_COLUMN))

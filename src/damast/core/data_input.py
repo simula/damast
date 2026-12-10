@@ -122,7 +122,7 @@ class Checksums:
                 sha256 = self._cached_sha256(file, stat)
 
                 path = file if self.base_dir is None else file.resolve().relative_to(self.base_dir.resolve())
-                checksums.append(FileChecksum(path=str(path), size=stat.st_size, sha256=sha256))
+                checksums.append(FileChecksum(path=path.as_posix(), size=stat.st_size, sha256=sha256))
 
         self._write_cache()
         return checksums

@@ -1009,7 +1009,7 @@ def test_materialize_writes_the_task_columns_once_with_the_run_statistics(tmp_pa
     assert materialized.column_names == columns
     assert [spec.name for spec in materialized.metadata.columns] == sorted(columns)
     # read from the file, not from the pipeline's input
-    assert str(filename) in materialized.lazyframe.explain()
+    assert filename.as_posix() in materialized.lazyframe.explain()
     assert not list(filename.parent.glob(".*unfinished"))
     # the run's statistics were computed in the same pass
     assert transformed.pending.done
