@@ -104,6 +104,13 @@ ml = [
     # END backends
 ]
 
+# a model as ONNX (damast.onnx): onnxruntime to predict; onnx and onnxscript to export with the torch backend
+onnx = [
+    "onnx",
+    "onnxruntime",
+    "onnxscript",
+]
+
 cuda = [
     "cudf",
     "polars[gpu]",
@@ -113,6 +120,8 @@ cuda = [
 
 test = [
     "damast[ml]",
+    # exporting a model as ONNX - onnxruntime has no wheel for python 3.14 on macOS yet
+    "damast[onnx]; sys_platform != 'darwin' or python_version < '3.14'",
     "coverage",
     # NetCDF loading (see PolarsDataFrame.import_netcdf)
     "netCDF4",

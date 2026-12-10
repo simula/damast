@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, ClassVar
 
 import polars
 
@@ -42,7 +42,33 @@ class PipelineElementTracker(ABC):
 
     A tracker that needs to compare the two ends correlates them by ``step.uuid`` and keeps its own
     state; it is never told the step's name, since the pipeline keys the merged result by that.
+
+    A tracker that queries the data sets :attr:`READS_DATA`, so that the pipeline lets its queries share
+    the computation of the steps - see :func:`damast.core.dataprocessing.DataProcessingPipeline.on_transform_end`.
     """
+
+    #: Whether the tracker queries a step's data - if so, the pipeline caches every step's output
+    READS_DATA: ClassVar[bool] = False
+
+    def merge(self, reports: list[dict[str, Any]]) -> dict[str, Any]:
+        """
+        The statistics of a step that ran on disjoint parts of the data one after another, from the reports
+        of the parts - as if it had run on all the data at once.
+
+        A tracker that cannot merge its statistics keeps the default, so a pipeline with it does not run
+        in parts - see :meth:`damast.core.dataprocessing.DataProcessingPipeline.check_partitionable`.
+
+        :param reports: The step's statistics of each part, merged over all trackers - each tracker takes
+            its own keys
+        :return: This tracker's statistics of the step
+        :raise NotImplementedError: If the tracker cannot merge its statistics
+        """
+        raise NotImplementedError(f"{self.__class__.__name__} cannot merge the statistics of parts")
+
+    @classmethod
+    def merges(cls) -> bool:
+        """Whether the tracker merges the statistics of parts - see :meth:`merge`."""
+        return cls.merge is not PipelineElementTracker.merge
 
     def on_step_start(self, step: PipelineElement, dataframes: dict[str, AnnotatedDataFrame]) -> None:
         """
@@ -97,6 +123,24 @@ class TimingTracker(PipelineElementTracker):
             "processing_time_in_s": (end_time - start_time).total_seconds(),
         }
 
+    def merge(self, reports: list[dict[str, Any]]) -> dict[str, Any]:
+        """The first start and the last end - and the time the step took in all parts."""
+        merged = {}
+
+        starts = [report["start_time"] for report in reports if "start_time" in report]
+        if starts:
+            merged["start_time"] = min(starts)
+
+        ends = [report["end_time"] for report in reports if "end_time" in report]
+        if ends:
+            merged["end_time"] = max(ends)
+
+        times = [report["processing_time_in_s"] for report in reports if "processing_time_in_s" in report]
+        if times:
+            merged["processing_time_in_s"] = sum(times)
+
+        return merged
+
 
 class RowCountTracker(PipelineElementTracker):
     """
@@ -112,6 +156,8 @@ class RowCountTracker(PipelineElementTracker):
     :param where: Count only the rows matching this predicate, e.g. to leave out helper rows
         that are not part of the data; all rows if not given
     """
+
+    READS_DATA: ClassVar[bool] = True
 
     def __init__(self, where: polars.Expr | None = None):
         self.where = where
@@ -144,6 +190,25 @@ class RowCountTracker(PipelineElementTracker):
 
         return Deferred([*inputs.values(), *outputs], report)
 
+    def merge(self, reports: list[dict[str, Any]]) -> dict[str, Any]:
+        """The rows of all parts: each count is the sum over the parts."""
+        reports = [report for report in reports if "output_dataframe_length" in report]
+        if not reports:
+            return {}
+
+        merged = {"output_dataframe_length": sum(report["output_dataframe_length"] for report in reports)}
+        if "input_dataframe_length" not in reports[0]:
+            return merged
+
+        lengths = {}
+        for report in reports:
+            for label, length in report["input_dataframe_length"].items():
+                lengths[label] = lengths.get(label, 0) + length
+
+        merged["input_dataframe_length"] = lengths
+        merged["rows_removed"] = sum(report["rows_removed"] for report in reports)
+        return merged
+
 
 class KeyTracker(PipelineElementTracker):
     """
@@ -173,6 +238,8 @@ class KeyTracker(PipelineElementTracker):
         very high-cardinality key is not free. Like :class:`RowCountTracker`'s counts they are
         deferred to the pass that produces the result.
     """
+
+    READS_DATA: ClassVar[bool] = True
 
     def __init__(self, keys: list[str], max_removed_keys: int = 10):
         if max_removed_keys < 0:
@@ -234,3 +301,34 @@ class KeyTracker(PipelineElementTracker):
             return {"keys": statistics} if statistics else {}
 
         return Deferred([query for _, query in [*queries_in, *queries_out]], report)
+
+    def merge(self, reports: list[dict[str, Any]]) -> dict[str, Any]:
+        """
+        The distinct entities of all parts: each count is the sum over the parts, and the sample of removed
+        values the smallest of the parts' samples.
+
+        Exact for parts that share no value of a tracked column, e.g. the data split by that column -
+        otherwise an entity in several parts is counted once per part.
+        """
+        merged = {}
+        for report in reports:
+            for key, statistics in report.get("keys", {}).items():
+                into = merged.setdefault(key, {
+                    "unique_in": 0,
+                    "unique_out": 0,
+                    "unique_removed": 0,
+                    "removed_sample": [],
+                    "removed_truncated": False,
+                })
+                into["unique_in"] += statistics["unique_in"]
+                into["unique_out"] += statistics["unique_out"]
+                into["unique_removed"] += statistics["unique_removed"]
+                into["removed_sample"] = sorted([*into["removed_sample"], *statistics["removed_sample"]])
+                into["removed_truncated"] |= statistics["removed_truncated"]
+
+        for statistics in merged.values():
+            sample = statistics["removed_sample"]
+            statistics["removed_sample"] = sample[:self.max_removed_keys]
+            statistics["removed_truncated"] |= len(sample) > self.max_removed_keys
+
+        return {"keys": merged} if merged else {}

@@ -9,6 +9,15 @@ __all__ = [
 ]
 DAMAST_DEFAULT_DATASOURCE = "df"
 
+#: The Parquet key/value metadata key under which `AnnotatedDataFrame` saves its metadata
+DAMAST_METADATA_KEY = "annotated_dataframe"
+
+#: Name of the report an experiment writes into its run directory
+DAMAST_EXPERIMENT_REPORT: str = "experiment-report.yaml"
+
+#: Name of the experiment's specification - what to run - which an experiment writes into its run directory
+DAMAST_EXPERIMENT_SPEC: str = "experiment.yaml"
+
 DECORATED_DESCRIPTION = "_damast_description"
 """Attribute description for :func:`describe`"""
 

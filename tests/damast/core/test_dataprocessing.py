@@ -1,3 +1,4 @@
+import copy
 
 import re
 
@@ -10,7 +11,7 @@ import damast
 from damast.core.data_description import CyclicMinMax, MinMax
 from damast.core.dataframe import AnnotatedDataFrame
 from damast.core.dataprocessing import DataProcessingPipeline, PipelineElement
-from damast.core.tracking import KeyTracker, RowCountTracker
+from damast.core.tracking import KeyTracker, RowCountTracker, TimingTracker
 from damast.core.decorators import (
     DAMAST_DEFAULT_DATASOURCE,
     DECORATED_INPUT_SPECS,
@@ -1268,6 +1269,73 @@ def test_default_trackers_report_timing_and_rows(tmp_path):
     assert stats["rows_removed"] == 4
 
 
+def _scans_of_one_pass(tmp_path, steps: int, **kwargs) -> tuple[int, str]:
+    """The Parquet scans in the plan of a pipeline run's single pass, and the result's own plan."""
+    from damast.data_handling.transformers.filters import Filter
+
+    source = tmp_path / "mmsi.parquet"
+    polars.DataFrame({"mmsi": [0, 1, 2, 3, 999999, 1000000, 1000000, 227991212]}).write_parquet(source)
+    adf = AnnotatedDataFrame(polars.scan_parquet(source),
+                             metadata=MetaData([DataSpecification(name="mmsi")]),
+                             validation_mode=damast.core.ValidationMode.IGNORE)
+
+    pipeline = DataProcessingPipeline(name="prepare", base_dir=tmp_path / f"steps-{steps}", **kwargs)
+    for step in range(steps):
+        pipeline.add(f"valid_mmsi_{step}", Filter(operator=">=", value=step), name_mappings={"x": "mmsi"})
+
+    result = pipeline.transform(df=adf)
+    queries = [query for deferred, _, _ in result.pending._entries for query in deferred.queries]
+    plan = polars.explain_all([*queries, result.lazyframe])
+    return plan.count("Parquet SCAN"), result.lazyframe.explain()
+
+
+def test_row_counts_share_the_steps_of_the_single_pass(tmp_path):
+    """Each step's row count reuses the step's output instead of rescanning the input and redoing the steps."""
+    one_step, _ = _scans_of_one_pass(tmp_path, steps=1)
+    five_steps, _ = _scans_of_one_pass(tmp_path, steps=5)
+
+    assert five_steps == one_step
+
+    _, untracked = _scans_of_one_pass(tmp_path, steps=5, trackers=[TimingTracker()])
+    assert "CACHE" not in untracked
+
+
+class _CountPerValue(PipelineElement):
+    """Joins its input with an aggregate of itself - its plan reads the step's input twice."""
+    @damast.core.input({"x": {"representation_type": int}})
+    @damast.core.output({"n": {}})
+    def transform(self, df: AnnotatedDataFrame) -> AnnotatedDataFrame:
+        counts = df.lazyframe.group_by("x").agg(polars.len().alias("n"))
+        df.lazyframe = df.lazyframe.join(counts, on="x", how="left")
+        return df
+
+
+class _CollectInput(PipelineElement):
+    """Computes its input right away - as a step that needs the data in memory does."""
+    @damast.core.input({"n": {}})
+    @damast.core.output({})
+    def transform(self, df: AnnotatedDataFrame) -> AnnotatedDataFrame:
+        df.lazyframe = df.lazyframe.collect().lazy()
+        return df
+
+
+def test_a_step_joining_its_input_with_itself_runs_with_trackers(tmp_path):
+    """A step may collect the output of a self-join, though the trackers put a cache point on it."""
+    from damast.data_handling.transformers.filters import Filter
+
+    pipeline = (DataProcessingPipeline(name="self_join", base_dir=tmp_path)
+                .add("double", _Double())
+                .add("count", _CountPerValue())
+                .add("collect", _CollectInput())
+                .add("at_least_2", Filter(operator=">=", value=2), name_mappings={"x": "x"}))
+
+    result = pipeline.transform(df=_annotated(x=[1, 2, 2, 3]))
+
+    assert result.collect().sort("x")["n"].to_list() == [2, 2, 1]
+    assert pipeline.processing_stats["count"]["output_dataframe_length"] == 4
+    assert pipeline.processing_stats["at_least_2"]["rows_removed"] == 1
+
+
 def test_trackers_can_be_replaced(tmp_path):
     """A given list replaces the defaults rather than adding to them."""
     pipeline = _keep_valid_mmsi(tmp_path, trackers=[RowCountTracker()])
@@ -1449,3 +1517,71 @@ def test_extend_rejects_a_pipeline_with_several_datasources(tmp_path):
 
     with pytest.raises(ValueError, match="several datasources"):
         DataProcessingPipeline(name="head", base_dir=tmp_path).extend(joined)
+
+
+# --- running in parts ------------------------------------------------------------------------
+
+def test_a_pipeline_runs_in_parts_only_if_its_steps_stay_within_the_column(tmp_path):
+    from damast.data_handling.transformers.augmenters import Lag
+    from damast.data_handling.transformers.filters import Filter
+
+    pipeline = (DataProcessingPipeline(name="parts", base_dir=tmp_path)
+                .add("valid", Filter(operator=">=", value=0), name_mappings={"x": "x"})
+                .add("previous", Lag(1), name_mappings={"group": "mmsi", "sort": "x", "x": "x", "out": "x_lag"}))
+
+    pipeline.check_partitionable("mmsi")
+    assert pipeline.stays_within("mmsi")
+    assert pipeline.steps_across("x") == ["previous"]
+
+    with pytest.raises(ValueError, match=r"the steps \['previous'\] may combine rows"):
+        pipeline.check_partitionable("x")
+
+    pipeline.add("double", _Double())
+    with pytest.raises(ValueError, match=r"\['double'\]"):
+        pipeline.check_partitionable("mmsi")
+
+
+def test_a_pipeline_runs_in_parts_only_if_its_trackers_merge(tmp_path):
+    from damast.core.tracking import PipelineElementTracker
+    from damast.data_handling.transformers.filters import Filter
+
+    class Unmerged(PipelineElementTracker):
+        def on_step_end(self, step, dataframes):
+            return {}
+
+    pipeline = DataProcessingPipeline(name="parts", base_dir=tmp_path, trackers=[TimingTracker(), Unmerged()]).add(
+        "valid", Filter(operator=">=", value=0), name_mappings={"x": "mmsi"})
+
+    with pytest.raises(ValueError, match=r"the trackers \['Unmerged'\] cannot merge"):
+        pipeline.check_partitionable("mmsi")
+
+
+def test_the_statistics_of_parts_merge_into_those_of_one_run(tmp_path):
+    from damast.data_handling.transformers.filters import Filter
+
+    def pipeline() -> DataProcessingPipeline:
+        return _keep_valid_mmsi(tmp_path, trackers=[TimingTracker(), RowCountTracker(),
+                                                    KeyTracker(["mmsi"], max_removed_keys=3)]).add(
+            "below_max", Filter(operator="<", value=300000000), name_mappings={"x": "mmsi"})
+
+    mmsis = [0, 1, 2, 3, 999999, 1000000, 1000000, 227991212, 400000000]
+    whole = pipeline()
+    whole.transform(df=_keyed_adf(mmsis))
+
+    in_parts = pipeline()
+    runs = []
+    for part in ([0, 1, 999999], [2, 3, 1000000, 1000000], [227991212, 400000000]):
+        in_parts.transform(df=_keyed_adf(part))
+        runs.append(copy.deepcopy(in_parts.processing_stats))
+
+    merged = in_parts.merge_processing_stats(runs)
+
+    assert merged is in_parts.processing_stats
+    for step in ("valid_mmsi", "below_max"):
+        for name in ("input_dataframe_length", "output_dataframe_length", "rows_removed", "keys"):
+            assert merged[step][name] == whole.processing_stats[step][name], (step, name)
+
+        assert merged[step]["processing_time_in_s"] == pytest.approx(
+            sum(run[step]["processing_time_in_s"] for run in runs))
+        assert merged[step]["start_time"] == runs[0][step]["start_time"]
+        assert merged[step]["end_time"] == runs[-1][step]["end_time"]

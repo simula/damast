@@ -1,7 +1,11 @@
 """An AIS data lake: daily Parquet files of several sources in a hive layout,
 
     <base>/source=<name>/date=YYYY-MM-DD/*.parquet
+    <base>/source=<name>/year=YYYY/date=YYYY-MM-DD/*.parquet
     <base>/source-mapping.yaml
+
+where a source's days may be grouped in year directories - each holding the days of its year - or not, or
+both: a file's day is that of its ``date=`` directory.
 
 with each source's columns mapped to :data:`CANONICAL_AIS_SCHEMA` by the
 mapping file::
@@ -24,6 +28,7 @@ import json
 import logging
 import os
 import re
+import time
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
@@ -32,11 +37,20 @@ import pyarrow.parquet as pq
 import yaml
 from pydantic import BaseModel, Field, field_validator
 
+from damast.core.constants import DAMAST_METADATA_KEY
+from damast.core.data_input import Checksums, FileChecksum
 from damast.utils.time import Time
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["CANONICAL_AIS_SCHEMA", "AISDataLake", "SourceMapping", "TimeInterval", "VesselCoverage"]
+__all__ = [
+    "CANONICAL_AIS_SCHEMA",
+    "AISDataLake",
+    "LakeFileChecksum",
+    "SourceMapping",
+    "TimeInterval",
+    "VesselCoverage",
+]
 
 CANONICAL_AIS_SCHEMA: list[str] = [
     "mmsi",
@@ -62,15 +76,29 @@ TRACK_COLUMNS = ["mmsi", "timestamp", "latitude", "longitude"]
 #: The row order `AISDataLake.ensure_sorted` establishes in each file: by vessel, then time
 SORT_COLUMNS = ["mmsi", "timestamp"]
 
-#: The Parquet key/value metadata key under which `AnnotatedDataFrame` saves its metadata
-DAMAST_METADATA_KEY = b"annotated_dataframe"
+#: Key of a file's Parquet metadata naming the canonical columns its rows are sorted by, comma-separated - written
+#: by `AISDataLake.ensure_sorted`, so that `AISDataLake.is_sorted` need not read the rows again
+SORTED_BY_KEY = "damast:sorted_by"
 
+#: Rows per row group of a file `AISDataLake.ensure_sorted` writes: a filter on the MMSI of a file sorted by it skips
+#: the other row groups, so smaller groups read less for a few vessels
+SORTED_ROW_GROUP_SIZE = 131_072
+
+#: Seconds between two progress messages of `AISDataLake.ensure_sorted`
+PROGRESS_SECONDS = 30.0
 
 class TimeInterval(BaseModel):
     """The first and last day a source has data for."""
 
     from_date: dt.date
     to_date: dt.date
+
+
+class LakeFileChecksum(FileChecksum):
+    """A file of a lake as it was read: its source and day, its path relative to the lake, size and SHA-256."""
+
+    source: str
+    day: dt.date
 
 
 class VesselCoverage(BaseModel):
@@ -119,6 +147,7 @@ class AISDataLake:
 
     SOURCE_DIR_REGEX: re.Pattern = re.compile(r"^source=(?P<source>.+)$")
     DATE_DIR_REGEX: re.Pattern = re.compile(r"^date=(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})$")
+    YEAR_DIR_REGEX: re.Pattern = re.compile(r"^year=(?P<year>[0-9]{4})$")
 
     def __init__(self, base_dir: Path | str):
         base_dir = Path(base_dir)
@@ -240,20 +269,68 @@ class AISDataLake:
         return lake, sorted(lake.sources)
 
     def misplaced_files(self, source: str) -> list[Path]:
-        """Parquet files of a source that :meth:`matching_files` ignores: in the
-        source directory itself, or in its subdirectories other than its days."""
-        found = []
-        try:
-            entries = list(self.source_dir(source).iterdir())
-        except (FileNotFoundError, NotADirectoryError):
-            return []
+        """Parquet files of a source that :meth:`matching_files` ignores: in the source directory or a year
+        directory itself, or in their subdirectories other than days - a day of another year included."""
+        _, others = self._day_dirs(source)
 
-        for entry in entries:
-            if entry.is_file() and entry.suffix == ".parquet":
-                found.append(entry)
-            elif entry.is_dir() and not self.DATE_DIR_REGEX.match(entry.name):
-                found.extend(f for f in entry.iterdir() if f.is_file() and f.suffix == ".parquet")
+        found = []
+        for folder in others:
+            found.extend(f for f in folder.iterdir() if f.is_file() and f.suffix == ".parquet")
         return sorted(found)
+
+    def _day_dirs(self, source: str) -> tuple[list[tuple[dt.date, Path]], list[Path]]:
+        """
+        The directories of a source: its days - directly in it or in the year directory of their year - and
+        the others, which may hold files but no days.
+
+        :param source: The source
+        :return: The days (unsorted), and the other directories: the source's own, its year directories, and
+            their subdirectories that are not days
+        """
+        source_dir = self.source_dir(source)
+        if not source_dir.is_dir():
+            return [], []
+
+        days = []
+        others = [source_dir]
+        for entry in source_dir.iterdir():
+            if not entry.is_dir():
+                continue
+
+            year_match = self.YEAR_DIR_REGEX.match(entry.name)
+            if year_match is None:
+                self._add_day_dir(entry, year=None, days=days, others=others)
+                continue
+
+            others.append(entry)
+            for date_dir in entry.iterdir():
+                if date_dir.is_dir():
+                    self._add_day_dir(date_dir, year=int(year_match.group("year")), days=days, others=others)
+
+        return days, others
+
+    def _add_day_dir(self, folder: Path, year: int | None, days: list[tuple[dt.date, Path]], others: list[Path]):
+        """Add folder to days if it is a day (of year, if given), to others otherwise."""
+        day = self._day_of(folder)
+        if day is None:
+            others.append(folder)
+        elif year is not None and day.year != year:
+            logger.warning(f"AISDataLake: a day not of its year directory: {folder}")
+            others.append(folder)
+        else:
+            days.append((day, folder))
+
+    def _day_of(self, folder: Path) -> dt.date | None:
+        """The day of a ``date=<day>`` directory, None for any other directory."""
+        m = self.DATE_DIR_REGEX.match(folder.name)
+        if m is None:
+            return None
+
+        try:
+            return dt.date.fromisoformat(m.group("date"))
+        except ValueError:
+            logger.warning(f"AISDataLake: not a valid day: {folder}")
+            return None
 
     @property
     def mapping_digest(self) -> str:
@@ -262,6 +339,50 @@ class AISDataLake:
         mapfile = self.base_dir / self.SOURCE_MAPPING_FILENAME
         return hashlib.sha1(mapfile.read_bytes()).hexdigest() if mapfile.is_file() else ""
 
+    def checksums(self, files: Iterable[Path | str], cache_file: Path | str | None = None) -> list[LakeFileChecksum]:
+        """The checksums of files of this lake - to record which data a run read.
+
+        :param files: Files of the lake, in ``source=<name>/[year=<year>/]date=<day>`` directories
+        :param cache_file: A Parquet file of the files hashed before, e.g. next to an `AISVesselIndex` - an
+            unchanged file (same size and modification time) is not hashed again
+        :return: Per file its source, day, path relative to the lake, size and SHA-256
+        :raises ValueError: if a file is not in a day directory of a source of this lake
+        """
+        files = [Path(f) for f in files]
+        located = [self._locate(file) for file in files]
+        checksums = Checksums(base_dir=self.base_dir, cache_file=cache_file).compute(files)
+
+        return [LakeFileChecksum(source=source, day=day, **checksum.model_dump())
+                for (source, day), checksum in zip(located, checksums, strict=True)]
+
+    def verify(self, checksums: Iterable[FileChecksum], cache_file: Path | str | None = None) -> list[str]:
+        """The files of this lake that are no longer as recorded.
+
+        :param checksums: The recorded checksums, e.g. of :meth:`checksums`
+        :param cache_file: A cache of the checksums, as :meth:`checksums` keeps it - an unchanged file (same size
+            and modification time) with the recorded SHA-256 is not read again
+        :return: A message per file that is missing, or whose size or content changed - empty if all match
+        """
+        return Checksums(base_dir=self.base_dir, cache_file=cache_file).verify(checksums)
+
+    def _locate(self, file: Path) -> tuple[str, dt.date]:
+        """The source and day of a file of this lake, from its ``source=<name>/[year=<year>/]date=<day>``
+        directories."""
+        day = self._day_of(file.parent)
+
+        source_dir = file.parent.parent
+        year_match = self.YEAR_DIR_REGEX.match(source_dir.name)
+        if year_match is not None:
+            source_dir = source_dir.parent
+
+        source_match = self.SOURCE_DIR_REGEX.match(source_dir.name)
+        in_lake = source_dir.parent.resolve() == self.base_dir.resolve()
+        of_year = year_match is None or (day is not None and day.year == int(year_match.group("year")))
+        if day is None or source_match is None or not in_lake or not of_year:
+            raise ValueError(f"AISDataLake: {file} is not in a day directory of a source of {self.base_dir}")
+
+        return source_match.group("source"), day
+
     @staticmethod
     def file_annotations(file: Path | str) -> dict[str, str] | None:
         """The dataset annotations (e.g. provider, license) a file's damast metadata carries.
@@ -269,7 +390,7 @@ class AISDataLake:
         :param file: a Parquet file
         :return: the non-empty annotations as strings, None if the file has no (readable) damast metadata
         """
-        raw = (pq.read_metadata(file).metadata or {}).get(DAMAST_METADATA_KEY)
+        raw = (pq.read_metadata(file).metadata or {}).get(DAMAST_METADATA_KEY.encode("utf-8"))
         if raw is None:
             return None
 
@@ -285,21 +406,11 @@ class AISDataLake:
         return {str(k): str(v) for k, v in annotations.items() if v not in (None, "")}
 
     def days(self, source: str) -> list[tuple[dt.date, Path]]:
-        """The source's day directories, sorted by day."""
-        try:
-            entries = list(self.source_dir(source).iterdir())
-        except (FileNotFoundError, NotADirectoryError):
-            return []
+        """The source's day directories - directly in it or in a year directory - sorted by day.
 
-        days = []
-        for date_dir in entries:
-            m = self.DATE_DIR_REGEX.match(date_dir.name)
-            if not m or not date_dir.is_dir():
-                continue
-            try:
-                days.append((dt.date.fromisoformat(m.group("date")), date_dir))
-            except ValueError:
-                logger.warning(f"AISDataLake: not a valid day: {date_dir}")
+        A day in both places is listed twice: once per directory.
+        """
+        days, _ = self._day_dirs(source)
         return sorted(days)
 
     def available_timeintervals(self) -> dict[str, TimeInterval]:
@@ -334,10 +445,17 @@ class AISDataLake:
                     if file.is_file():
                         yield source, day, file
 
-    def scan_source(self, source: str, files: list[Path], columns: list[str] | None = None) -> pl.LazyFrame:
+    def scan_source(self,
+                    source: str,
+                    files: list[Path],
+                    columns: list[str] | None = None,
+                    include_file_paths: str | None = None) -> pl.LazyFrame:
         """The files of one source in the canonical schema: renamed, the
-        timestamp parsed to a naive UTC datetime and scale applied. columns:
-        the canonical columns to keep (all mapped ones if None).
+        timestamp parsed to a naive UTC datetime and scale applied - as one
+        scan of all files, which must share their schema. columns: the
+        canonical columns to keep (all mapped ones if None).
+        include_file_paths: if given, a column of this name holds each row's
+        file, as given.
 
         :raises ValueError: if the mapping file has no entry for the source
         """
@@ -346,7 +464,11 @@ class AISDataLake:
             raise ValueError(f"AISDataLake: could not find source={source!r} in mapping file")
 
         wanted = [c for c in (columns or CANONICAL_AIS_SCHEMA) if c in mapping.columns]
-        lf = pl.scan_parquet(files).select([pl.col(mapping.columns[c]).alias(c) for c in wanted])
+        selected = [pl.col(mapping.columns[c]).alias(c) for c in wanted]
+        if include_file_paths is not None:
+            selected.append(pl.col(include_file_paths))
+
+        lf = pl.scan_parquet(files, include_file_paths=include_file_paths).select(selected)
 
         if "timestamp" in wanted:
             lf = Time.with_naive_utc(lf, "timestamp", mapping.timestamp_format)
@@ -381,34 +503,48 @@ class AISDataLake:
     def is_sorted(self, source: str, file: Path, by: list[str] | None = None) -> bool:
         """Whether a file's rows are in order of the canonical columns (nulls last).
 
+        A file `ensure_sorted` wrote says so in its metadata (:data:`SORTED_BY_KEY`) - only the others are read.
+
         :param source: the file's source, whose mapping gives the columns
         :param file: a Parquet file of the source
         :param by: the canonical columns, default :data:`SORT_COLUMNS`
         :raises ValueError: if the source has no mapping, or it maps not all of by
         """
-        keys = self._sort_keys(source, file, list(by or SORT_COLUMNS))
+        by = list(by or SORT_COLUMNS)
+        keys = self._sort_keys(source, file, by)
+        if self.sorted_by(file) == by:
+            return True
+
         names = [key.meta.output_name() for key in keys]
         frame = pl.scan_parquet(file).select(keys).with_row_index("_row").collect()
         order = frame.sort(names, nulls_last=True, maintain_order=True)["_row"]
         return order.equals(frame["_row"])
 
-    def _sort_file(self, source: str, file: Path, by: list[str]) -> None:
-        """Rewrite a file with its rows sorted, keeping its columns and key/value metadata
-        (e.g. damast's); replaced only once the sorted file is written."""
-        frame = pl.read_parquet(file)
-        sorted_frame = frame.sort(self._sort_keys(source, file, by), nulls_last=True, maintain_order=True)
+    @staticmethod
+    def sorted_by(file: Path) -> list[str] | None:
+        """The canonical columns a file's metadata says its rows are sorted by (:data:`SORTED_BY_KEY`), if any."""
+        value = (pq.read_metadata(file).metadata or {}).get(SORTED_BY_KEY.encode())
+        return None if value is None else value.decode().split(",")
 
+    def _sort_file(self, source: str, file: Path, by: list[str]) -> None:
+        """Rewrite a file with its rows sorted, in a streaming pass - keeping its columns and key/value metadata
+        (e.g. damast's), adding :data:`SORTED_BY_KEY`; replaced only once the sorted file is written."""
         # Polars writes its own arrow schema
         metadata = {
             key.decode(): value.decode()
             for key, value in (pq.read_metadata(file).metadata or {}).items()
             if not key.startswith(b"ARROW:")
         }
+        metadata[SORTED_BY_KEY] = ",".join(by)
 
         # Not *.parquet, so matching_files never picks it up
         staged = file.with_name(f".{file.name}.staged")
         try:
-            sorted_frame.write_parquet(staged, metadata=metadata or None)
+            (
+                pl.scan_parquet(file)
+                .sort(self._sort_keys(source, file, by), nulls_last=True, maintain_order=True)
+                .sink_parquet(staged, metadata=metadata, row_group_size=SORTED_ROW_GROUP_SIZE, engine="streaming")
+            )
             os.replace(staged, file)
         finally:
             staged.unlink(missing_ok=True)
@@ -442,15 +578,23 @@ class AISDataLake:
 
             mapped.add(source)
 
+        files = list(self.matching_files(from_time=from_time, to_time=to_time, sources=mapped))
         unsorted = []
-        for source, _, file in self.matching_files(from_time=from_time, to_time=to_time, sources=mapped):
-            if self.is_sorted(source, file, by):
-                continue
+        started = last_progress = time.perf_counter()
+        for number, (source, _, file) in enumerate(files, start=1):
+            if not self.is_sorted(source, file, by):
+                if not dry_run:
+                    self._sort_file(source, file, by)
+                    logger.info(f"AISDataLake.ensure_sorted: sorted {file} by {by}")
+                unsorted.append(file)
 
-            if not dry_run:
-                self._sort_file(source, file, by)
-                logger.info(f"AISDataLake.ensure_sorted: sorted {file} by {by}")
-            unsorted.append(file)
+            now = time.perf_counter()
+            if now - last_progress >= PROGRESS_SECONDS and number < len(files):
+                left = (len(files) - number) * (now - started) / number
+                logger.info(f"AISDataLake.ensure_sorted: {number} of {len(files)} files checked, {len(unsorted)}"
+                            f" {'out of order' if dry_run else 'sorted'} - about {left / 60:.0f} min left")
+                last_progress = now
+
         return unsorted
 
     def by_mmsi_quickview(

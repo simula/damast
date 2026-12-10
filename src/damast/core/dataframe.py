@@ -29,6 +29,7 @@ from damast.utils.io import DataFile
 
 from .annotations import Annotation
 from .constants import (
+    DAMAST_METADATA_KEY,
     DAMAST_SPEC_SUFFIX,
     DAMAST_SUPPORTED_FILE_FORMATS,
 )
@@ -42,9 +43,7 @@ from .types import DataFrame, XDataFrame
 __all__ = ["AnnotatedDataFrame"]
 
 
-logging.basicConfig()
 _log: Logger = getLogger(__name__)
-_log.setLevel(INFO)
 
 COMPRESSION_CODECS = ["NONE", "SNAPPY", "GZIP", "BROTLI", "LZ4", "ZSTD", "BZ2"]
 
@@ -230,7 +229,7 @@ class AnnotatedDataFrame(XDataFrame):
             XDataFrame.export_hdf5(self.lazyframe, filename)
             self._metadata.append_to_hdf(filename)
 
-        self._metadata.save_yaml(filename=Path(filename).with_suffix(DAMAST_SPEC_SUFFIX))
+        self._metadata.save_yaml(filename=Path(filename).resolve().with_suffix(DAMAST_SPEC_SUFFIX))
         return self
 
     def export(self, filename: str | Path, compression: str | None = None, compression_level: int | None = None):
@@ -265,7 +264,7 @@ class AnnotatedDataFrame(XDataFrame):
                     staged,
                     compression=compression,
                     compression_level=compression_level,
-                    metadata={"annotated_dataframe": json.dumps(dict(self._metadata), default=str)},
+                    metadata={DAMAST_METADATA_KEY: json.dumps(dict(self._metadata), default=str)},
                 )
                 os.replace(staged, path)
             finally:
@@ -547,7 +546,7 @@ class AnnotatedDataFrame(XDataFrame):
 
         file_formats = set()
         for f in files:
-            path = Path(f)
+            path = Path(f).resolve()
             if not path.exists():
                 raise FileNotFoundError(f"{cls.__name__}.from_files: could not find {f}")
 
@@ -561,7 +560,7 @@ class AnnotatedDataFrame(XDataFrame):
         load_fn = getattr(cls, f"load_{file_format}", None) if file_format else None
 
         if load_fn:
-            df, metadata = load_fn(files)
+            df, metadata = load_fn([Path(x).resolve() for x in files])
             if materialize:
                 df = cls.materialize_if_it_fits(df, files)
         else:
@@ -679,7 +678,7 @@ class AnnotatedDataFrame(XDataFrame):
         :param materialize: See :meth:`from_files`
 
         """
-        return cls.from_files([filename],
+        return cls.from_files([Path(filename).resolve()],
                               metadata_required=metadata_required,
                               validation_mode=validation_mode,
                               merge_strategy=merge_strategy,

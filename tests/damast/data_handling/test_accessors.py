@@ -574,6 +574,21 @@ def test_group_window_accessor_tile_windows_subsample_repeats_with_the_seed(irre
     assert first.with_row_index().sort("id", "window_start")["index"].to_list() == list(range(20))
 
 
+def test_group_window_accessor_tile_windows_with_a_seed_ignore_the_draws_before(irregular_dataframe):
+    from damast.utils import set_random_seed
+
+    gwa = GroupWindowAccessor(irregular_dataframe, group_column="id", timestamp_column="timestamp")
+
+    set_random_seed(7)
+    first = gwa.tile_windows(window=WINDOW, max_gap=MAX_GAP, max_windows=20, seed=3)
+    # e.g. a training drawing batches before
+    np.random.random(100)
+    second = gwa.tile_windows(window=WINDOW, max_gap=MAX_GAP, max_windows=20, seed=3)
+
+    assert first.height == 20 and first.equals(second)
+    assert not first.equals(gwa.tile_windows(window=WINDOW, max_gap=MAX_GAP, max_windows=20, seed=4))
+
+
 def test_group_window_accessor_batches_repeat_with_the_seed(irregular_dataframe):
     from damast.utils import set_random_seed
 
@@ -604,3 +619,52 @@ def test_group_window_accessor_balances_the_classes(irregular_dataframe):
 
     assert abs(odd_share(True) - 0.5) < 0.05
     assert abs(odd_share(False) - 0.2) < 0.05
+
+
+def test_group_window_accessor_windows_never_contain_a_segment_break(irregular_dataframe):
+    """A marked row, e.g. a position jump, splits a group like a gap - and belongs to no window."""
+    marked = irregular_dataframe.with_columns(jump=(pl.col("id") == 0) & (pl.col("timestamp") % 7 == 0))
+    gwa = GroupWindowAccessor(marked, group_column="id", timestamp_column="timestamp")
+    jumps = marked.filter("jump")["timestamp"].to_numpy()
+
+    tiled = gwa.tile_windows(window=WINDOW, forecast_horizon=HORIZON, max_gap=MAX_GAP, segment_breaks="jump")
+    without = gwa.tile_windows(window=WINDOW, forecast_horizon=HORIZON, max_gap=MAX_GAP)
+
+    starts = tiled.filter(pl.col("id") == 0)["window_start"].to_numpy()
+    assert not any(((jumps >= t0) & (jumps <= t0 + WINDOW + HORIZON)).any() for t0 in starts)
+    # the other groups keep their windows
+    assert tiled.filter(pl.col("id") != 0).equals(without.filter(pl.col("id") != 0))
+    assert tiled.filter(pl.col("id") == 0).height < without.filter(pl.col("id") == 0).height
+
+    # the windows of a tiling without breaks that contain one
+    spans = gwa.spans_break(without, "jump", window=WINDOW, forecast_horizon=HORIZON)
+    expected = [gid == 0 and bool(((jumps >= t0) & (jumps <= t0 + WINDOW + HORIZON)).any())
+                for gid, t0 in without.select("id", "window_start").iter_rows()]
+    assert spans.to_list() == expected
+    assert spans.sum() > 0
+
+    # training draws respect them too
+    generator = gwa.to_keras_generator(WINDOW_FEATURES, target=["z"], window=WINDOW, sequence_length=10,
+                                       forecast_horizon=HORIZON, max_gap=MAX_GAP, batch_size=50, infinite=True,
+                                       segment_breaks="jump")
+    X, _ = next(iter(generator))
+    assert X.shape[0] == 50
+
+
+def test_group_window_accessor_tile_windows_at_most_so_many_per_group(irregular_dataframe):
+    gwa = GroupWindowAccessor(irregular_dataframe, group_column="id", timestamp_column="timestamp")
+    tiles = gwa.tile_windows(window=WINDOW, forecast_horizon=HORIZON, max_gap=MAX_GAP)
+
+    capped = gwa.tile_windows(window=WINDOW, forecast_horizon=HORIZON, max_gap=MAX_GAP, max_windows_per_group=3,
+                              seed=1)
+
+    per_group = capped.group_by("id").len()
+    assert per_group["len"].max() == 3
+    assert set(per_group["id"]) == set(tiles["id"])
+    # drawn from the tiles, by the seed alone
+    assert capped.join(tiles, on=["id", "window_start"], how="anti").is_empty()
+    assert capped.equals(gwa.tile_windows(window=WINDOW, forecast_horizon=HORIZON, max_gap=MAX_GAP,
+                                          max_windows_per_group=3, seed=1))
+    # then at most max_windows of them
+    assert gwa.tile_windows(window=WINDOW, forecast_horizon=HORIZON, max_gap=MAX_GAP, max_windows_per_group=3,
+                            max_windows=5, seed=1).height == 5

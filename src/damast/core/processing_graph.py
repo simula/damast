@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import copy
 import inspect
-from typing import Any
+from typing import Any, ClassVar
 import uuid as uuid_module
 
 import networkx as nx
@@ -20,6 +20,10 @@ class DataSource(PipelineElement):
     PipelineElement that marks a datasource, e.g.,
     an annotated dataframe that needs to be processed
     """
+
+    #: The data passes unchanged - a join of datasources is a step of its own
+    LOCALITY: ClassVar[str | None] = PipelineElement.ROW_WISE
+
     def __init__(self):
         super().__init__()
 

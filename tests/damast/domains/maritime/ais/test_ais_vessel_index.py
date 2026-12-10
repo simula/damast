@@ -148,6 +148,30 @@ def test_refresh_is_incremental(lake_dir, tmp_path):
     assert index.refresh().read == 2
 
 
+def test_an_interrupted_refresh_continues_from_its_checkpoint(lake_dir, tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    read = []
+    original = VesselDay.from_file.__func__
+
+    def stopped_at_the_third_file(cls, lake, source, day, file):
+        if len(read) == 2:
+            raise KeyboardInterrupt
+        read.append(file)
+        return original(cls, lake, source, day, file)
+
+    monkeypatch.setattr(VesselDay, "from_file", classmethod(stopped_at_the_third_file))
+    with pytest.raises(KeyboardInterrupt):
+        AISVesselIndex(AISDataLake(lake_dir), cache).refresh(checkpoint_seconds=0)
+    monkeypatch.undo()
+
+    # the files read before the interruption were saved, so only the rest is read
+    resumed = AISVesselIndex(AISDataLake(lake_dir), cache)
+    stats = resumed.refresh()
+    assert (stats.files, stats.read) == (3, 1)
+    assert resumed.frame.equals(AISVesselIndex(AISDataLake(lake_dir), tmp_path / "whole").refresh() and
+                                AISVesselIndex(AISDataLake(lake_dir), tmp_path / "whole")._load_cached())
+
+
 def test_refresh_skips_unmapped_sources_corrupt_and_misplaced_files(lake_dir, tmp_path, caplog):
     _write(lake_dir, "unmapped", dt.date(2026, 6, 1), pl.DataFrame({"x": [1]}))
     corrupt = lake_dir / "source=aisdk" / "date=2026-06-03" / "corrupt.parquet"

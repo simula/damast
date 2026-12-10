@@ -51,6 +51,12 @@ class AISDecoder:
 
     _NAV_STATUS_CODES: dict[str, int] = AISNavigationalStatus.get_mapping()
 
+    #: Per coded column the codes of its labels and its largest code, see :meth:`with_codes`
+    CODED_COLUMNS: dict[str, tuple[dict[str, int], int]] = {
+        "nav_status": (_NAV_STATUS_CODES, 15),
+        "ship_type": (ShipType.get_mapping(), 99),
+    }
+
     @staticmethod
     def valid_position(latitude: str = "latitude", longitude: str = "longitude") -> pl.Expr:
         """
@@ -131,6 +137,52 @@ class AISDecoder:
             return code
 
         return cls._NAV_STATUS_CODES.get(normalise_label(value))
+
+    @classmethod
+    def with_codes(cls, frame: pl.LazyFrame) -> pl.LazyFrame:
+        """
+        A frame with its coded columns (:attr:`CODED_COLUMNS`) as Int64 codes, where a source reports them as
+        text - as :meth:`nav_status` and :meth:`ship_type` decode a value, but in one vectorised pass. Numeric
+        columns are kept as they are.
+
+        :param frame: Columns in the canonical schema, e.g. of `AISDataLake.scan_source`
+        :return: The frame, its text coded columns decoded - a label or number the column does not know as null
+        """
+        schema = frame.collect_schema()
+        decoded = [cls.text_codes(column, labels, maximum).alias(column)
+                   for column, (labels, maximum) in cls.CODED_COLUMNS.items()
+                   if schema.get(column) == pl.String]
+
+        return frame.with_columns(decoded) if decoded else frame
+
+    @classmethod
+    def text_codes(cls, column: str, labels: dict[str, int], maximum: int) -> pl.Expr:
+        """
+        The codes of a text column: digits as the number, if it is at most ``maximum``; otherwise the label's
+        code, compared as `normalise_label` does - camel case split, lower case, each run of other characters
+        an underscore.
+
+        :param column: Name of the column
+        :param labels: Per normalised label its code
+        :param maximum: The largest code
+        :return: An Int64 expression, null where the value is neither
+        """
+        text = pl.col(column).str.strip_chars()
+        number = text.cast(pl.Int64, strict=False)
+        label = (
+            text
+            .str.replace_all(r"([a-z0-9])([A-Z])", "${1}_${2}")
+            .str.replace_all(r"([A-Z])([A-Z][a-z])", "${1}_${2}")
+            .str.to_lowercase()
+            .str.replace_all(r"[^0-9a-z]+", "_")
+            .str.strip_chars("_")
+        )
+
+        return (
+            pl.when(text.str.contains(r"^[0-9]+$"))
+            .then(pl.when(number <= maximum).then(number))
+            .otherwise(label.replace_strict(labels, default=None, return_dtype=pl.Int64))
+        )
 
     @staticmethod
     def imo(value: Any) -> int | None:

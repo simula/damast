@@ -375,6 +375,9 @@ class AISVesselIndex:
 
     INDEX_FILENAME = "vessel-index.parquet"
 
+    #: Seconds between two progress messages of :meth:`refresh`
+    PROGRESS_SECONDS = 30.0
+
     META_FILENAME = "vessel-index.json"
 
     def __init__(self, lake: AISDataLake, cache_dir: Path | str, sources: Iterable[str] | None = None):
@@ -400,9 +403,14 @@ class AISVesselIndex:
 
     # --- building -----------------------------------------------------------
 
-    def refresh(self) -> RefreshStats:
+    def refresh(self, checkpoint_seconds: float | None = None) -> RefreshStats:
         """Rescan the lake, read new or changed files and save the index.
 
+        Logs its progress every :attr:`PROGRESS_SECONDS` while it reads files.
+
+        :param checkpoint_seconds: If given, the index is also saved at most this often while files are read - so
+            that a refresh that is stopped, e.g. at a job's time limit, continues from there: the next refresh
+            reads only the files not saved yet
         :raises ValueError: if the lake's mapping file is malformed
         """
         started = time.perf_counter()
@@ -423,12 +431,30 @@ class AISVesselIndex:
         unchanged = [str(f[2]) for f in found if known.get(str(f[2])) == (f[3], f[4])]
         to_read = [f for f in found if known.get(str(f[2])) != (f[3], f[4])]
 
+        if to_read:
+            logger.info(f"AISVesselIndex: {self.lake.base_dir}: {len(to_read)} of {len(found)} files to read")
+
         frames = [cached.filter(pl.col("file").is_in(unchanged))]
-        for source, day, file, _, _ in to_read:
+        reading = time.perf_counter()
+        last_progress = last_checkpoint = reading
+        for number, (source, day, file, _, _) in enumerate(to_read, start=1):
             try:
                 frames.append(VesselDay.from_file(self.lake, source, day, file))
             except Exception as e:  # A corrupt or half-written file must not stop the index
                 logger.warning(f"AISVesselIndex: skipping {file}: {e}")
+
+            now = time.perf_counter()
+            if now - last_progress >= self.PROGRESS_SECONDS and number < len(to_read):
+                left = (len(to_read) - number) * (now - reading) / number
+                logger.info(f"AISVesselIndex: {number} of {len(to_read)} files read, up to {source} {day}"
+                            f" - about {left / 60:.0f} min left")
+                last_progress = now
+
+            if checkpoint_seconds is not None and now - last_checkpoint >= checkpoint_seconds:
+                frames = [pl.concat(frames)]
+                self._frame = frames[0].sort("source", "mmsi", "day")
+                self._save()
+                last_checkpoint = time.perf_counter()
 
         self._frame = pl.concat(frames).sort("source", "mmsi", "day")
 

@@ -4,8 +4,9 @@ Module containing decorators and classes to model data processing pipelines
 from __future__ import annotations
 
 import copy
-import gc
+import hashlib
 import importlib
+import inspect
 import os
 import tempfile
 import traceback as tc
@@ -14,6 +15,7 @@ from logging import Logger, getLogger
 from pathlib import Path
 from typing import Any
 
+import polars
 import pydantic
 import yaml
 from tqdm import tqdm
@@ -600,6 +602,117 @@ class DataProcessingPipeline(PipelineElement):
             yaml.dump(dict(self), f)
         return filename
 
+    def fingerprint(self) -> dict[str, Any]:
+        """
+        What determines this pipeline's result - for a key of it, e.g. in an experiment's protocol.
+
+        Unlike its description (``dict(pipeline)``), it holds no random node ids and no directories: steps are
+        numbered in the order they were added, edges refer to those numbers. Each step has the SHA-256 of its
+        class' source, so that a change of the code - not only of the parameters - changes it.
+
+        :return: ``name``, ``steps`` (per step its ``name``, ``transformer`` description and ``source`` digest,
+            None if the source is unavailable) and ``edges``
+        """
+        nodes = list(self.processing_graph.nodes())
+        index = {str(node.uuid): position for position, node in enumerate(nodes)}
+        graph = dict(self.processing_graph)
+
+        return {
+            "name": self.name,
+            "steps": [
+                {
+                    "name": node.name,
+                    "transformer": dict(node.transformer),
+                    "source": self.source_digest(type(node.transformer)),
+                }
+                for node in nodes
+            ],
+            "edges": [{"from": index[edge["from"]], "to": index[edge["to"]], "slot": edge["slot"]}
+                      for edge in graph["edges"]],
+        }
+
+    @classmethod
+    def source_digest(cls, klass: type) -> str | None:
+        """
+        The SHA-256 of a class' source.
+
+        :param klass: The class
+        :return: The digest, None if the source is not available - e.g. for a class defined interactively
+        """
+        try:
+            source = inspect.getsource(klass)
+        except (OSError, TypeError):
+            return None
+
+        return hashlib.sha256(source.encode("utf-8")).hexdigest()
+
+    def stays_within(self, column: str) -> bool:
+        """
+        Whether every step combines only rows sharing a value of the column - see :meth:`steps_across`.
+
+        :param column: The column the data would be split by
+        :return: True if the pipeline gives the same result on the data split by the column, part by part
+        """
+        return not self.steps_across(column)
+
+    def steps_across(self, column: str) -> list[str]:
+        """
+        The steps that may combine rows with different values of the column - as declared by
+        :attr:`damast.core.transformations.PipelineElement.LOCALITY`, so a join of another datasource among them.
+
+        :param column: The column the data would be split by
+        :return: The names of those steps
+        """
+        return [node.name for node in self.processing_graph.nodes() if not node.transformer.stays_within(column)]
+
+    def check_partitionable(self, column: str) -> None:
+        """
+        Ensure that the pipeline can run on the data split by the column, one part after another: every step
+        stays within the column's values, and every tracker merges the statistics of the parts.
+
+        :param column: The column the data would be split by
+        :raise ValueError: If a step may combine rows across values of the column, or a tracker cannot merge
+        """
+        steps = self.steps_across(column)
+        if steps:
+            raise ValueError(f"{self.__class__.__name__} '{self.name}': the steps {steps} may combine rows with"
+                             f" different '{column}' - declare their LOCALITY if they do not")
+
+        trackers = [tracker.__class__.__name__ for tracker in self._trackers if not tracker.merges()]
+        if trackers:
+            raise ValueError(f"{self.__class__.__name__} '{self.name}': the trackers {trackers} cannot merge the"
+                             f" statistics of parts")
+
+    def merge_processing_stats(self, runs: list[dict[str, dict[str, Any]]]) -> dict[str, dict[str, Any]]:
+        """
+        Make the statistics of runs on disjoint parts of the data those of this pipeline - as if it had run
+        on all the data once - see :meth:`damast.core.tracking.PipelineElementTracker.merge`.
+
+        :param runs: :func:`processing_stats` of each run
+        :return: The merged statistics, now :func:`processing_stats`
+        """
+        merged = {}
+        for step in runs[0] if runs else []:
+            reports = [run.get(step, {}) for run in runs]
+            statistics = merged.setdefault(step, {})
+            for tracker in self._trackers:
+                statistics.update(tracker.merge(reports))
+
+        self._processing_stats = merged
+        return merged
+
+    def load_stats(self, filename: str | Path) -> dict[str, dict[str, Any]]:
+        """
+        Take the statistics of a run as written by :meth:`save_stats` - e.g. of a run whose result is reused.
+
+        :param filename: The file :meth:`save_stats` wrote
+        :return: The statistics, now :func:`processing_stats`
+        """
+        with open(filename) as f:
+            self._processing_stats = yaml.safe_load(f)["steps"] or {}
+
+        return self._processing_stats
+
     def save_stats(self, dir: str | Path | None = None) -> Path:
         """
         Save the statistics of the last :func:`transform` run - see :func:`processing_stats`.
@@ -871,9 +984,6 @@ class DataProcessingPipeline(PipelineElement):
                 if verbose:
                     print(f"Preview step #{idx} {node} (1 row)")
                     print(f"{node.result.head(1).collect()}")
-
-                # Ensure to cleanup after each step
-                gc.collect()
             except Exception as e:
                 # Keep the full original traceback - truncating to the last frames only
                 # hides exactly where in the pipeline element (not in damast internals) the
@@ -938,6 +1048,15 @@ class DataProcessingPipeline(PipelineElement):
         step_name = self.processing_graph[step.uuid].name
         statistics = self._processing_stats.setdefault(step_name, {})
         pending = deferred.current()
+
+        # A tracker's query reads only the columns it needs, so after projection pushdown its plan no longer
+        # matches the pipeline's: polars would scan the input and redo every earlier step once per query.
+        # A cache point shares the step's output between the result and all queries of the single pass.
+        # The select on top is not a no-op for polars (2.1, 2.2): a plan whose root is a cache over a subplan
+        # reading another cache twice - a step joining its input with itself - panics when collected.
+        if pending is not None and any(tracker.READS_DATA for tracker in self._trackers):
+            adf.lazyframe = adf.lazyframe.cache().select(polars.all())
+
         for tracker in self._trackers:
             report = tracker.on_step_end(step, {DAMAST_DEFAULT_DATASOURCE: adf})
             if not isinstance(report, Deferred):

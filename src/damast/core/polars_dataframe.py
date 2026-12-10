@@ -348,11 +348,13 @@ class PolarsDataFrame(metaclass=Meta):
 
         The cache is invalidated automatically whenever `lazyframe` is reassigned.
         """
-        if not column_names:
-            return
-
         for column_name in column_names:
             self.ensure_column(column_name)
+
+        # nested columns have no value range, see minmax
+        column_names = [c for c in column_names if not self.dtype(c).is_nested()]
+        if not column_names:
+            return
 
         fields = []
         for column_name in column_names:
@@ -382,6 +384,10 @@ class PolarsDataFrame(metaclass=Meta):
 
         if column_name in self._minmax_cache:
             return self._minmax_cache[column_name]
+
+        # polars >= 2.2 orders lists and arrays, returning a Series per bound: no value range for nested columns
+        if self.dtype(column_name).is_nested():
+            raise ValueError(f"damast.core.polars_dataframe.minmax: no min/max for the nested column {column_name}")
 
         try:
             result = self.lazyframe.select([

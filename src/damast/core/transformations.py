@@ -16,7 +16,7 @@ from collections.abc import Callable
 from logging import getLogger
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 import polars
@@ -563,6 +563,14 @@ class Transformer:
             return self.transform(df,other)
 
 class PipelineElement(Transformer):
+    #: Value of :attr:`LOCALITY` for a step that treats each row on its own
+    ROW_WISE: ClassVar[str] = "row-wise"
+
+    #: Which rows the step combines - :attr:`ROW_WISE`, the name of the input that holds the group for a
+    #: step combining rows within a group, or None if the step may combine any rows, e.g. to fit a scale to
+    #: the whole data - see :meth:`stays_within`
+    LOCALITY: ClassVar[str | None] = None
+
     #: Pipeline in which context this processor will be run
     parent_pipeline: 'DataProcessingPipeline' #noqa
 
@@ -577,6 +585,22 @@ class PipelineElement(Transformer):
         :param pipeline: Parent pipeline
         """
         self.parent_pipeline = pipeline
+
+    def stays_within(self, column: str) -> bool:
+        """
+        Whether the step combines only rows that share a value of the column - so that it gives the same
+        result on the data split by that column into parts, one part at a time.
+
+        :param column: The column the data would be split by
+        :return: True for a :attr:`ROW_WISE` step, or a step whose group input is mapped to the column
+        """
+        if self.LOCALITY is None:
+            return False
+
+        if self.LOCALITY == self.ROW_WISE:
+            return True
+
+        return self.get_name(self.LOCALITY) == column
 
     @property
     def name_mappings(self) -> dict[str, dict[str, str]]:

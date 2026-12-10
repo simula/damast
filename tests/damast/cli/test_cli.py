@@ -505,3 +505,38 @@ class {}(PipelineElement):
     )
 
 
+
+
+
+def _unsorted_file(path: Path) -> Path:
+    polars.DataFrame({
+        "mmsi": [3, 1, None, 2, 1, 3],
+        "time": [5, 9, 1, 4, 2, 1],
+        "value": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+    }).write_parquet(path)
+    return path
+
+
+@pytest.mark.parametrize("output", ["--save-as", "--output-dir"])
+def test_convert_sorts_by_columns(tmp_path, output, script_runner):
+    source = _unsorted_file(tmp_path / "input.parquet")
+    target = tmp_path / "sorted.parquet" if output == "--save-as" else tmp_path / "out"
+
+    result = script_runner.run(['damast', 'convert', '-f', str(source), output, str(target),
+                                '--sort-by', 'mmsi', 'time'])
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    written = target if output == "--save-as" else target / "input.parquet"
+    frame = AnnotatedDataFrame.from_file(written).collect()
+    assert frame.select("mmsi", "time").rows() == [(1, 2), (1, 9), (2, 4), (3, 1), (3, 5), (None, 1)]
+    assert frame["value"].to_list() == [0.5, 0.2, 0.4, 0.6, 0.1, 0.3]
+
+
+def test_convert_refuses_to_sort_by_an_unknown_column(tmp_path, script_runner):
+    source = _unsorted_file(tmp_path / "input.parquet")
+
+    result = script_runner.run(['damast', 'convert', '-f', str(source),
+                                '--save-as', str(tmp_path / "out.parquet"), '--sort-by', 'MMSI'])
+
+    assert result.returncode != 0
+    assert "--sort-by: no column ['MMSI']" in result.stdout

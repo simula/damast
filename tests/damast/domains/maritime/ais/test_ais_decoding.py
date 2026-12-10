@@ -2,6 +2,8 @@ import polars as pl
 import pytest
 
 from damast.domains.maritime.ais.decoding import AISDecoder
+from damast.domains.maritime.ais.navigational_status import AISNavigationalStatus
+from damast.domains.maritime.ais.vessel_types import ShipType
 
 
 def test_valid_position():
@@ -93,3 +95,39 @@ def test_most_common_prefers_available_values():
     by_mmsi = dict(result.sort("mmsi").iter_rows())
     # "not available" loses to real types; ties go to the smallest code
     assert by_mmsi == {1: 70, 2: 0, 3: 70}
+
+
+@pytest.mark.parametrize("column, decode, names", [
+    ("nav_status", AISDecoder.nav_status, [status.name for status in AISNavigationalStatus]),
+    ("ship_type", AISDecoder.ship_type, list(ShipType.get_mapping())),
+])
+def test_with_codes_decodes_text_as_each_value_is_decoded(column, decode, names):
+    labels = AISDecoder.CODED_COLUMNS[column][0]
+    values = [
+        *names,
+        *labels,
+        "Under way using engine",
+        "  Moored ",
+        "Unknown value",
+        "unknown",
+        "Tanker",
+        "Spare 1",
+        "5",
+        "15",
+        "99",
+        "100",
+        "",
+        None,
+    ]
+    frame = pl.LazyFrame({column: pl.Series(values, dtype=pl.String)})
+
+    decoded = AISDecoder.with_codes(frame).collect()
+
+    assert decoded.schema[column] == pl.Int64
+    assert decoded[column].to_list() == [None if value is None else decode(value) for value in values]
+
+
+def test_with_codes_keeps_numeric_columns():
+    frame = pl.LazyFrame({"nav_status": pl.Series([0, 15], dtype=pl.UInt8), "sog": ["1.5", "2"]})
+
+    assert AISDecoder.with_codes(frame).collect().equals(frame.collect())

@@ -38,6 +38,9 @@ Alternatively run:
 
 In general please adhere to the existing code style and folder structuring.
 
+A decision that changes how damast works is recorded in [DESIGN.md](DESIGN.md) - or, if it revises one there,
+updated with a line on what changed and why.
+
 Have a look at the existing module structure and consider where to put your additions to the project.
 Are they domain specific, are there general changes? Will your change affect existing code.
 

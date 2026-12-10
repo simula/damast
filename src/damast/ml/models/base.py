@@ -87,6 +87,10 @@ class BaseModel(ABC):
     #: Underlying keras model
     model: keras.Model
 
+    #: Name of the loss this model trains with, e.g. ``"damast>GaussianNLL"`` for a forecast of a normal
+    #: distribution - None for the experiment's loss. A subclass or an instance may set it.
+    loss_function: str | None = None
+
     # Computation
     distribution_strategy: object | None
 
@@ -247,7 +251,37 @@ class BaseModel(ABC):
               epochs: int = 1,
               initial_epoch: int = 0,
               save_history: bool = True,
+              patience: int = 10,
+              min_delta: float = 0.0,
+              reduce_lr_patience: int | None = None,
+              reduce_lr_factor: float = 0.5,
               **kwargs) -> None:
+        """
+        Train the model, keeping the weights of its best epoch - a model without trainable weights, e.g. a fixed
+        baseline, only evaluated instead (:meth:`_evaluate_untrained`).
+
+        :param training_data: The training data
+        :param validation_data: The validation data
+        :param monitor: The quantity that decides the best epoch, early stopping and the learning rate
+        :param mode: Whether ``monitor`` is best at its ``min`` or ``max``
+        :param epochs: The most epochs to train
+        :param initial_epoch: The epoch to start from
+        :param save_history: Whether to write the history of the training after every epoch
+        :param patience: Epochs without an improvement of ``monitor``, after which the training stops
+        :param min_delta: Smallest change of ``monitor`` that counts as an improvement
+        :param reduce_lr_patience: Epochs without an improvement, after which the learning rate is multiplied by
+            ``reduce_lr_factor`` - None to keep the learning rate
+        :param reduce_lr_factor: Factor the learning rate is reduced by
+        """
+        if not self.model.trainable_weights:
+            self._evaluate_untrained(training_data,
+                                     validation_data,
+                                     steps=kwargs.get("steps_per_epoch"),
+                                     validation_steps=kwargs.get("validation_steps"),
+                                     batch_size=kwargs.get("validation_batch_size"),
+                                     save_history=save_history)
+            return
+
         try:
             callbacks = []
             # check https://keras.io/api/callbacks/ for available callbacks
@@ -267,12 +301,23 @@ class BaseModel(ABC):
                 save_best_only=True)
             callbacks.append(model_checkpoint_cb)
 
+            # before the history: it adds the learning rate to the epoch's logs
+            if reduce_lr_patience is not None:
+                callbacks.append(keras.callbacks.ReduceLROnPlateau(monitor=monitor,
+                                                                   mode=mode,
+                                                                   patience=reduce_lr_patience,
+                                                                   min_delta=min_delta,
+                                                                   factor=reduce_lr_factor))
+
             if save_history:
                 # written after every epoch, so that a running training can be followed and compared
                 callbacks.append(keras.callbacks.CSVLogger(str(self.model_dir / HISTORY_FILENAME),
                                                            append=initial_epoch > 0))
 
-            early_stopping_cb = keras.callbacks.EarlyStopping(patience=10,
+            early_stopping_cb = keras.callbacks.EarlyStopping(monitor=monitor,
+                                                              mode=mode,
+                                                              patience=patience,
+                                                              min_delta=min_delta,
                                                               restore_best_weights=True)
             callbacks.append(early_stopping_cb)
 
@@ -295,6 +340,48 @@ class BaseModel(ABC):
                                           )
         except Exception as e:
             raise RuntimeError(f"{self.__class__.__name__}: Training of {self.name} failed") from e
+
+    def _evaluate_untrained(self,
+                            training_data: Generator,
+                            validation_data: Generator,
+                            steps: int | None,
+                            validation_steps: int | None,
+                            save_history: bool,
+                            batch_size: int | None = None) -> None:
+        """
+        Instead of the training of a model without trainable weights, which could not change it: its weights as
+        the best checkpoint, and as its history one epoch - its losses and metrics on the training and the
+        validation data, as an epoch of :meth:`train` records them.
+
+        :param training_data: The training data
+        :param validation_data: The validation data - batches, or the inputs and targets of fixed windows
+        :param steps: The training batches to evaluate on - all if None
+        :param validation_steps: The validation batches to evaluate on - all if None
+        :param save_history: Whether to write the history
+        :param batch_size: The batch size of validation data given as inputs and targets
+        """
+        logger.info(f"{self.__class__.__name__}._evaluate_untrained: {self.name} has no trainable weights - not"
+                    f" trained, only evaluated")
+        self.history = None
+
+        self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
+        self.model.save_weights(self.checkpoints_dir / CHECKPOINT_BEST)
+        if not save_history:
+            return
+
+        fit = self.model.evaluate(training_data, steps=steps, return_dict=True, verbose=0)
+        if isinstance(validation_data, tuple):
+            # fixed validation windows, as inputs and targets - all of them
+            validation = self.model.evaluate(*validation_data, batch_size=batch_size, return_dict=True, verbose=0)
+        else:
+            validation = self.model.evaluate(validation_data, steps=validation_steps, return_dict=True, verbose=0)
+        row = {
+            "epoch": 0,
+            **fit,
+            **{f"val_{name}": value for name, value in validation.items()},
+        }
+        columns = ["epoch", *sorted(set(row) - {"epoch"})]
+        pd.DataFrame([row], columns=columns).to_csv(self.model_dir / HISTORY_FILENAME, index=False)
 
     def get_evaluations(self) -> DataFrame:
         """
